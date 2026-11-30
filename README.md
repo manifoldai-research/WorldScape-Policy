@@ -9,7 +9,7 @@ WorldScape Policy 2.0 is a controllable World Action Model (WAM) that introduces
 
 ## 📢 News
 
-- **`[2026-11-30]`** 🚀 We released **WorldScape Policy 2.5-Preview**, achieving 🏆 **Rank 1 by average success rate (SR)** on the [RoboDojo-Sim](https://robodojo-benchmark.com/leaderboard#robodojo) policy leaderboard (excluding agents) and 🏆 **Rank 1 by overall Score** on [Bench2Dex-Vision](https://bench2dex.github.io/Bench2Dex-Leaderboard/?group=standard&rank_metric=score&rank_channel=mean&rank_dir=descending&metric=sr&channel=mean&policy_scope=without-tactile) (Vision-Only track). Technical report is coming soon.
+- **`[2026-11-30]`** 🚀 We released **WorldScape Policy 2.5-Preview**, achieving 🏆 **Rank 1 by average success rate (SR)** on the [RoboDojo](https://robodojo-benchmark.com/leaderboard#robodojo) leaderboard (excluding agents) and 🏆 **Rank 1 by overall Score** on [Bench2Dex](https://bench2dex.github.io/Bench2Dex-Leaderboard/?group=standard&rank_metric=score&rank_channel=mean&rank_dir=descending&metric=sr&channel=mean&policy_scope=without-tactile) (Vision-Only track). Technical report is coming soon ☕️.
 - **`[2026-09-20]`** 🤖 WorldScape Policy is integrated into [XPolicyLab](https://github.com/XPolicyLab/XPolicyLab) , and achieved 🏆 **Rank 1** in the clean2clean track on the [RoboTwin 2.0](https://robodojo-benchmark.com/leaderboard#robotwin) leaderboard.
 - **`[2026-09-20]`** 🚀 We released the posttrained model checkpoint for `RoboTwin2.0-Full`.
 - **`[2026-08-31]`** 🚀 We released the pretrained and posttrained model checkpoints (e.g. `RoboTwin2.0-C2R`), pre-training and post-training recipes, and evaluation code for simulation benchmark and real-robot deployment.
