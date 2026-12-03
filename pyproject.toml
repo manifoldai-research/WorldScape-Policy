@@ -67,6 +67,7 @@ core = [
     "sentencepiece",
     "tqdm>=4.66",
 ]
+robodojo = ["peft>=0.5,<1"]
 train = [
     "pandas>=2.2,<3.1",
     "h5py>=3.10,<4",

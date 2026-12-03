@@ -91,6 +91,10 @@ MP4 files.
 See the [data preparation guide](tools/data/README.md) for expected schemas,
 conversion commands, output layouts, and validation steps.
 
+### RoboDojo three-view training
+
+Use the official RoboDojo LeRobot joint dataset for training. See the [training guide](docs/robodojo_three_view.md).
+
 ## 📦 Download models
 
 All checkpoint paths below are relative to `manifoldai-research/WorldScape-Policy-2/`.

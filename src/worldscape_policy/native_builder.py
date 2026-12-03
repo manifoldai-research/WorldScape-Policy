@@ -95,6 +95,7 @@ def build_wan22_policy_from_checkpoint(
     vlm_attn_implementation: str | None = None,
     tokenizer_path: str | None = None,
     pretrained_action_adapter_index: int | None = None,
+    inference_dtype: torch.dtype | None = None,
     validate_checkpoint_artifacts: bool = True,
     model_config: Mapping[str, Any] | None = None,
     generation_config: Mapping[str, Any] | None = None,
@@ -237,25 +238,35 @@ def build_wan22_policy_from_checkpoint(
 
     if mode is InteractionMode.AUTO:
         backbone = _required_mapping(raw, "backbone_cfg")
-        vlm_overrides: dict[str, Any] = {}
-        if vlm_pretrained_path is not None:
-            vlm_overrides["vlm_base"] = vlm_pretrained_path
-        if vlm_cot_prompt is not None:
-            vlm_overrides["vlm_cot_prompt"] = vlm_cot_prompt
-        if vlm_attn_implementation is not None:
-            vlm_overrides["attn_implementation"] = vlm_attn_implementation
-        for key in ("enable_planning_branch", "planning_num_tokens"):
-            if key in action:
-                vlm_overrides[key] = action[key]
-        vlm = _instantiate(
-            backbone,
-            target=(
-                "worldscape_policy.conditioning.vlm.qwen3vl."
-                "QwenPlanningEncoder"
-            ),
-            **vlm_overrides,
-        )
-        projector = _build_projector(action)
+        joint = native_config.model.condition_router.auto.feature_mode == "joint_t5_vlm"
+        if joint:
+            from worldscape_policy.conditioning.vlm.qwen_tshape import TARGET
+            if backbone.get("_target_") != TARGET:
+                raise ValueError("Unexpected three-view Qwen target")
+            vlm = _instantiate(backbone, target=TARGET, checkpoint_dir=directory, cache_only=training)
+            projector = _build_projector(action)
+            if initialization != "checkpoint":
+                nn.init.zeros_(projector.weight)
+        else:
+            vlm_overrides: dict[str, Any] = {}
+            if vlm_pretrained_path is not None:
+                vlm_overrides["vlm_base"] = vlm_pretrained_path
+            if vlm_cot_prompt is not None:
+                vlm_overrides["vlm_cot_prompt"] = vlm_cot_prompt
+            if vlm_attn_implementation is not None:
+                vlm_overrides["attn_implementation"] = vlm_attn_implementation
+            for key in ("enable_planning_branch", "planning_num_tokens"):
+                if key in action:
+                    vlm_overrides[key] = action[key]
+            vlm = _instantiate(
+                backbone,
+                target=(
+                    "worldscape_policy.conditioning.vlm.qwen3vl."
+                    "QwenPlanningEncoder"
+                ),
+                **vlm_overrides,
+            )
+            projector = _build_projector(action)
         output_norm: nn.Module | None = (
             nn.LayerNorm(int(_required_value(action, "vlm_context_dim")))
             if bool(action.get("output_norm", True))
@@ -281,6 +292,8 @@ def build_wan22_policy_from_checkpoint(
                 action.get("align_proj_gate_grad_clip_norm", 0.5)
             ),
             auto_context_length=action.get("auto_context_length"),
+            auto_feature_mode=(native_config.model.condition_router.auto.feature_mode if mode is InteractionMode.AUTO else "perception_planning"),
+            history_memory=native_config.model.history_memory,
             max_history_steps=int(action.get("infer_memory_fifo_max_steps", 8)),
             view_index=int(action.get("view_index", 0)),
             tiled=bool(action.get("tiled", False)),
@@ -330,6 +343,9 @@ def build_wan22_policy_from_checkpoint(
             directory,
             validate_artifacts=not is_native_bundle,
         )
+        if (initialization == "checkpoint_overlay" and mode is InteractionMode.AUTO and joint
+                and any(k.startswith("condition_router.auto.projector.") for k in state_dict)):
+            raise ValueError("Initialize the three-view fusion projector from a Stage-1 checkpoint")
         checkpoint_loaded = _load_policy_state(
             policy,
             state_dict,
@@ -340,6 +356,10 @@ def build_wan22_policy_from_checkpoint(
     policy.initialization_report = report.as_dict()
     LOGGER.info("WSP initialization sources: %s", json.dumps(report.as_dict()))
     policy.train(training).requires_grad_(training)
+    if inference_dtype is not None:
+        if training or inference_dtype not in (torch.float32, torch.bfloat16):
+            raise ValueError("inference_dtype requires evaluation and float32 or bfloat16")
+        policy.to(dtype=inference_dtype)
     return policy.to(device)
 
 

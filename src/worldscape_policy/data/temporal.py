@@ -15,6 +15,8 @@ class TemporalPackingIndices:
     action: np.ndarray
     state: np.ndarray
     anchors: np.ndarray
+    video_valid: np.ndarray | None = None
+    action_valid: np.ndarray | None = None
 
     def validate(
         self, max_chunk_size: int, *, action_steps_per_chunk: int = 24
@@ -37,8 +39,11 @@ class LanguageTemporalPacker:
     max_chunk_size: int = 4
     chunk_size: int = 24
     video_offsets: tuple[int, ...] | None = None
+    pad_tail: bool = False
 
     def __post_init__(self) -> None:
+        if self.pad_tail and (self.max_chunk_size != 1 or self.chunk_size != 24):
+            raise ValueError("Tail padding requires one H24 chunk")
         if self.max_chunk_size <= 0:
             raise ValueError("max_chunk_size must be positive")
         if self.chunk_size not in {24, 48}:
@@ -73,6 +78,25 @@ class LanguageTemporalPacker:
             raise ValueError("trajectory_ids must match language length")
         target_language = labels[anchor]
         target_trajectory = trajectories[anchor]
+
+        if self.pad_tail:
+            if not 0 <= anchor_index < length:
+                raise ValueError("padded anchor must be a real episode frame")
+            # Do not import a different instruction or trajectory into a tail.
+            end = min(anchor + self.chunk_size + 1, length)
+            if (np.any(labels[anchor:end] != target_language)
+                    or np.any(trajectories[anchor:end] != target_trajectory)):
+                raise ValueError("tail padding cannot cross a language/trajectory boundary")
+            action = anchor + np.arange(self.chunk_size, dtype=np.int64)
+            video = anchor + np.arange(9, dtype=np.int64) * (self.chunk_size // 8)
+            result = TemporalPackingIndices(
+                video=np.minimum(video, length - 1),
+                action=np.minimum(action, length - 1),
+                state=np.asarray([anchor]), anchors=np.asarray([anchor]),
+                video_valid=video < length, action_valid=action < length,
+            )
+            result.validate(1, action_steps_per_chunk=self.chunk_size)
+            return result
 
         def compatible(candidate: int) -> bool:
             # The final endpoint belongs to the same language and trajectory.

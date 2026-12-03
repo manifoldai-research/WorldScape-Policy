@@ -435,6 +435,8 @@ def _apply_freezing(
             if mode is InteractionMode.AUTO
             else ("condition_router.auto",)
         )
+    if getattr(getattr(getattr(model, "condition_router", None), "auto", None), "feature_mode", None) == "joint_t5_vlm":
+        unused_paths = ()
     report = native_freeze_policy(freeze_config, strict=strict).apply(
         model,
         unused_module_paths=unused_paths,

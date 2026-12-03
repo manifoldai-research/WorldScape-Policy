@@ -1,0 +1,249 @@
+includes:
+- common_wan22.yaml
+selectors:
+  task: robodojo
+  run_name: ${oc.env:RUN_NAME,robodojo_5b_joint_t5_vlm}
+  mode: auto
+  visual_prompt: none
+  dataset_name: robodojo_tshape_vlm
+  three_view: enabled
+profiles:
+  dataset_name:
+    robodojo_tshape_vlm:
+      _requires_:
+        mode: auto
+        visual_prompt: none
+  three_view:
+    enabled:
+      model:
+        expected_mode: auto
+        text_encoder_pretrained_path: null
+        vlm_pretrained_path: null
+        vlm_cot_prompt: null
+        vlm_token_dim: 7680
+        vlm_context_dim: 4096
+        model_config:
+          model:
+            mode: auto
+            shape:
+              vlm_token_dim: 7680
+            event_memory:
+              enabled: false
+            condition_router:
+              auto:
+                feature_mode: joint_t5_vlm
+                context_length: 512
+                output_norm: false
+                semantic_gate_only: false
+                vlm:
+                  target: worldscape_policy.conditioning.vlm.qwen_tshape.TShapeVLMFeatureEncoder
+                  parameters:
+                    input_color_order: rgb
+                    feature_identity: ${oc.env:QWEN_FEATURE_ID}
+                projector:
+                  kind: linear
+                  input_dim: 7680
+                  output_dim: 4096
+            wam:
+              core:
+                parameters:
+                  prune_single_chunk_clean_future: true
+      data_loader:
+        mode: auto
+        augment_video: false
+        dataset_kwargs:
+          history_num_frames: 0
+          vlm_feature_cache: ${oc.env:QWEN_FEATURE_CACHE}
+          vlm_feature_identity: ${oc.env:QWEN_FEATURE_ID}
+      batch_adapter:
+        vlm_feature_key: tshape_vlm_features
+      prompt_schedule:
+        enabled: false
+      objective:
+        semantic_forcing_weight: 0.0
+        planning_ce_weight: 0.0
+      freeze:
+        config:
+          vlm: true
+          qformer: null
+          t5: true
+          wam: false
+          action_adapters: false
+          condition_projector: false
+          event_memory: true
+      trainer:
+        t5_prompt_template: null
+        vlm_prompt_template: null
+model:
+  pretrained_action_adapter_index: ${oc.decode:${oc.env:PRETRAINED_ACTION_ADAPTER_INDEX,4}}
+  model_config:
+    model:
+      shape:
+        num_frames: ${oc.decode:${oc.env:WAM_NUM_FRAMES,9}}
+        actions_per_block: 24
+        action_horizon: 24
+      visual_memory:
+        persistent_prompt: none
+        diffusion_view_layout: mosaic_T
+      wam:
+        core:
+          parameters:
+            frame_seqlen: 120
+            num_action_per_block: 24
+            max_chunk_size: ${oc.decode:${oc.env:WAM_MAX_CHUNK_SIZE,1}}
+            gradient_checkpointing: true
+            visual_memory: true
+            gradient_checkpointing_skip_last: 14
+      condition_router:
+        auto:
+          vlm:
+            parameters: null
+        interactive:
+          t5:
+            parameters:
+              force_eval: true
+      history_memory:
+        enabled: true
+        include_current: false
+        history_frames: 8
+        stride: 24
+        train_stride_jitter: false
+        encode_microbatch: 4
+  tokenizer_path: ${oc.env:TOKENIZER_DIR}
+  text_encoder_pretrained_path: null
+  image_encoder_pretrained_path: null
+  vae_pretrained_path: null
+  diffusion_model_pretrained_path: null
+noise_kernel:
+  config:
+    num_action_per_block: 24
+    action_horizon: 24
+batch_adapter:
+  _target_: worldscape_policy.training.robodojo_tail_padding.RoboDojoTailPaddingBatchAdapter
+  embodiment_ids:
+    robodojo: 0
+  diffusion_view_layout: mosaic_T
+data_loader:
+  _target_: worldscape_policy.training.data.build_registered_loader
+  dataset_plugin: worldscape_policy.data.robodojo_tshape_vlm
+  dataset_name: ${selectors.dataset_name}
+  batch_size: ${oc.decode:${oc.env:PER_DEVICE_TRAIN_BATCH_SIZE,8}}
+  shuffle: true
+  bucket_by_length: true
+  num_workers: ${oc.decode:${oc.env:DATALOADER_NUM_WORKERS,2}}
+  prefetch_factor: ${oc.decode:${oc.env:DATALOADER_PREFETCH_FACTOR,1}}
+  persistent_workers: true
+  seed: ${oc.decode:${oc.env:SEED,62}}
+  action_mode: joint
+  relative_action: false
+  wo_norm: false
+  normalization_statistics_path: ${oc.env:ZSCORE_STATS_PATH}
+  normalization_clip_range:
+  - -5.0
+  - 5.0
+  augment_video: false
+  training: true
+  dataset_kwargs:
+    data_root: ${oc.env:DATA_ROOT}
+    embodiment: robodojo
+    action_horizon: 24
+    temporal_packing: true
+    max_chunk_size: ${oc.decode:${oc.env:WAM_MAX_CHUNK_SIZE,1}}
+    max_event_chunks: 1
+    history_num_frames: 0
+    history_stride: 24
+    single_high_level_instruction_per_episode: true
+    episode_cache_size: ${oc.decode:${oc.env:LEROBOT_EPISODE_CACHE_SIZE,2}}
+    selective_video_decode: ${oc.decode:${oc.env:ROBODOJO_SELECTIVE_VIDEO_DECODE,true}}
+    video_seek: ${oc.decode:${oc.env:ROBODOJO_VIDEO_SEEK,true}}
+    video_frame_cache_mb: ${oc.decode:${oc.env:ROBODOJO_VIDEO_FRAME_CACHE_MB,256}}
+    video_decode_threads: ${oc.decode:${oc.env:ROBODOJO_VIDEO_DECODE_THREADS,4}}
+    cache_video_resize_width: null
+    cache_video_resize_height: null
+    wo_norm: false
+    seed: ${oc.decode:${oc.env:SEED,62}}
+    history_memory: ${model.model_config.model.history_memory}
+    pad_tail: true
+    task_sampling_weights:
+      build_tower: 3.0
+      cover_blocks: 3.0
+      deposit_coin: 3.0
+      fasten_screws: 3.0
+      fill_pen_holder: 3.0
+      fold_clothes: 3.0
+      hang_mugs: 3.0
+      insert_tubes: 3.0
+      make_kong: 3.0
+      make_toast: 3.0
+      match_and_pick_from_conveyor: 3.0
+      organize_table: 3.0
+      pack_objects_into_box: 3.0
+      play_tic_tac_toe: 3.0
+      plug_in_charger: 3.0
+      pour_balls_into_vase: 3.0
+      pour_liquid_into_cup: 3.0
+      press_by_number: 3.0
+      put_bottles_into_dustbin: 3.0
+      sort_nesting_dolls_by_size: 3.0
+      stack_blocks: 3.0
+      stack_bowls: 3.0
+      store_laptop_and_headphones: 3.0
+      swap_T: 3.0
+      swap_blocks: 3.0
+      sweep_blocks: 3.0
+native_export:
+  enabled: true
+  every_checkpoint: true
+  model_variant: wsp2-wan22-5b
+  tokenizer_source: ${model.tokenizer_path}
+  normalization:
+    schema_version: '1'
+    visual:
+      input_range: zero_one
+      model_range: minus_one_one
+    state:
+      kind: bundled
+      reference: transform_bundle.json
+    action:
+      kind: bundled
+      reference: transform_bundle.json
+  provenance:
+    exporter: worldscape-policy-native-training
+    task: robodojo
+  transform_bundle:
+    _target_: worldscape_policy.training.native_export.build_zscore_transform_bundle
+    image_input_range: zero_one
+    statistics_path: ${oc.env:ZSCORE_STATS_PATH}
+    clip_range:
+    - -5.0
+    - 5.0
+    action_mode: joint
+    relative_action: false
+    provenance:
+      source: robodojo-lerobot-v21
+      normalization: global_zscore
+    embodiments:
+      robodojo:
+        embodiment_id: 0
+        max_state_dim: 64
+        max_action_dim: 32
+        state_fields:
+        - - state.vector
+          - 14
+        action_fields:
+        - - action.vector
+          - 14
+trainer:
+  t5_prompt_template: A video shows that a robot {instruction} The robot {instruction}
+profile_order:
+- mode
+- visual_prompt
+- dataset_name
+- deepspeed_mode
+- three_view
+objective:
+  action_loss:
+    _target_: worldscape_policy.training.objective.ActionFlowLoss
+    normalize_valid_timesteps: true
+training:
+  max_steps: ${oc.decode:${oc.env:MAX_STEPS,60000}}

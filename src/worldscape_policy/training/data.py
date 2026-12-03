@@ -63,6 +63,9 @@ class _MapTransformedDataset(Dataset):
     def __init__(self, dataset: Any, transform: NativeEventTransform) -> None:
         self.dataset = dataset
         self.transform = transform
+        sampler_factory = getattr(dataset, "build_distributed_sampler", None)
+        if sampler_factory is not None:
+            self.build_distributed_sampler = sampler_factory
         group_provider = getattr(dataset, "sample_group_key", None)
         if group_provider is not None:
             self.sample_group_key = group_provider
@@ -148,7 +151,8 @@ class _LengthBucketBatchSampler(Sampler[list[int]]):
         self.seed = int(seed)
         self.epoch = 0
         self.offset = 0
-        self.distributed = DistributedSampler(
+        sampler_factory = getattr(dataset, "build_distributed_sampler", DistributedSampler)
+        self.distributed = sampler_factory(
             dataset,
             num_replicas=world_size,
             rank=rank,
@@ -234,10 +238,16 @@ class _LengthBucketBatchSampler(Sampler[list[int]]):
     def __len__(self) -> int:
         return len(self._batches())
 
-    def state_dict(self) -> dict[str, int]:
-        return {"version": 1, "epoch": self.epoch, "offset": self.offset}
+    def state_dict(self) -> dict[str, Any]:
+        state = {"version": 1, "epoch": self.epoch, "offset": self.offset}
+        fingerprint = getattr(self.distributed, "sampling_fingerprint", None)
+        if fingerprint is not None:
+            state["sampling_fingerprint"] = fingerprint
+        return state
 
-    def load_state_dict(self, state: dict[str, int]) -> None:
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        if state.get("sampling_fingerprint") != getattr(self.distributed, "sampling_fingerprint", None):
+            raise ValueError("Task sampling configuration/data differ from resume; use a new output directory")
         if int(state.get("version", -1)) != 1:
             raise ValueError("unsupported length-bucket sampler state")
         self.epoch = int(state["epoch"])

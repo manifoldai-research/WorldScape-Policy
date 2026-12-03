@@ -31,6 +31,7 @@ class WorldScapePolicy(nn.Module):
         wam: nn.Module,
         visual_memory: VisualPrefillManager,
         configured_mode: InteractionMode | str | None = None,
+        history_prefix_encoder: nn.Module | None = None,
         vlm_preprocessing: dict[str, Any] | None = None,
     ) -> None:
         super().__init__()
@@ -41,13 +42,16 @@ class WorldScapePolicy(nn.Module):
         if not isinstance(visual_memory, VisualPrefillManager):
             raise TypeError("visual_memory must be a VisualPrefillManager")
         self.visual_memory = visual_memory
+        self.history_prefix_encoder = history_prefix_encoder
         self.vlm_preprocessing = deepcopy(vlm_preprocessing)
         self.configured_mode = (
             InteractionMode.parse(configured_mode)
             if configured_mode is not None
             else None
         )
+        direct_prefix = getattr(condition_router.auto, "feature_mode", None) in {"joint_t5_vlm"}
         self.training_supported_modes: tuple[InteractionMode, ...] = (
+            (InteractionMode.AUTO,) if direct_prefix else
             (InteractionMode.AUTO, InteractionMode.INTERACTIVE)
             if self.configured_mode is InteractionMode.AUTO
             else (
@@ -123,7 +127,19 @@ class WorldScapePolicy(nn.Module):
                 condition,
                 semantic_target=semantic_target.detach(),
             )
-        return replace(condition, visual_memory=visual_state)
+        history_prefix = None
+        if self.history_prefix_encoder is not None:
+            auto_prefix = (parsed_mode is InteractionMode.AUTO and getattr(self.condition_router.auto, "feature_mode", None) in {"joint_t5_vlm"})
+            if (parsed_mode is not InteractionMode.INTERACTIVE and not auto_prefix) or prompts.visual_prompt != "none":
+                raise ValueError("visual history requires interactive mode and no goal/demo prompt")
+            if observation.visual_history is None:
+                raise ValueError("history policy requires real episode visual_history")
+            history_prefix = self.history_prefix_encoder.encode_history(
+                observation.visual_history, self.visual_memory.codec,
+            )
+        elif observation.visual_history is not None:
+            raise ValueError("visual_history supplied to a policy without history enabled")
+        return replace(condition, visual_memory=visual_state, history_prefix_latents=history_prefix)
 
     def training_forward(
         self,
@@ -170,6 +186,8 @@ class WorldScapePolicy(nn.Module):
             recent_visual_prefill=condition.visual_memory.recent_observation_latents,
             clean_video_latents=clean_video_latents,
             clean_video_normalized=clean_video_normalized,
+            **({"history_prefix_prefill": condition.history_prefix_latents}
+               if self.history_prefix_encoder is not None else {}),
         )
         if not isinstance(output, WorldActionOutput):
             raise TypeError(
@@ -254,6 +272,8 @@ class WorldScapePolicy(nn.Module):
             negative_cross_attention_tokens=condition.negative_cross_attention_tokens,
             visual_memory=condition.visual_memory,
             generator=generator,
+            **({"history_prefix_prefill": condition.history_prefix_latents}
+               if self.history_prefix_encoder is not None else {}),
         )
         return self._attach_memory(output, condition)
 
@@ -277,7 +297,8 @@ class WorldScapePolicy(nn.Module):
                 getattr(getattr(self.wam, "core", None), "max_chunk_size", 0)
             )
             if max_chunk_size == 1:
-                # Every local replan starts from the latest real observation.
+                # One-chunk checkpoints restart their local causal window at
+                # every replan, so position 0 must be the current real frame.
                 return reference_video[:, -1:], True
             return reference_video[:, :1], True
         return observation.head_view, False

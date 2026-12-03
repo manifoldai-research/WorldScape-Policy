@@ -76,6 +76,7 @@ class ModelReadyTrainingBatch:
     semantic_mask: Tensor | None = None
     planning_labels: Tensor | None = None
     planning_labels_text: list[str | None] | None = None
+    video_mask: Tensor | None = None
 
     def validate(self) -> None:
         self.observation.validate()
@@ -116,6 +117,11 @@ class ModelReadyTrainingBatch:
         ):
             if tensor.shape[0] != batch_size:
                 raise ValueError(f"{name} must have batch size {batch_size}")
+        if self.video_mask is not None and (
+            self.video_mask.dtype is not torch.bool
+            or self.video_mask.shape != (batch_size, self.clean_video_latents.shape[2])
+        ):
+            raise ValueError("video_mask must be bool [B, latent_T]")
         if self.action_dim_mask is not None and self.action_dim_mask.shape not in {
             (self.clean_action.shape[-1],),
             (batch_size, self.clean_action.shape[-1]),
@@ -166,6 +172,7 @@ class NativeWan22BatchAdapter:
         action_dim: int | None = None,
         state_dim: int | None = None,
         diffusion_view_layout: str = "mosaic_2x2",
+        vlm_feature_key: str | None = None,
         vlm_preprocessing: Mapping[str, Any] | None = None,
     ) -> None:
         self.video_latent_encoder = video_latent_encoder
@@ -179,6 +186,7 @@ class NativeWan22BatchAdapter:
         self.diffusion_view_layout = validate_diffusion_view_layout(
             diffusion_view_layout
         )
+        self.vlm_feature_key = vlm_feature_key
         self.vlm_preprocessing = validate_vlm_preprocessing(vlm_preprocessing)
         if self.diffusion_video_preprocessor is None:
             raise ValueError("diffusion_video_preprocessor is required")
@@ -311,6 +319,9 @@ class NativeWan22BatchAdapter:
                 embodiment_id=embodiment_id,
                 vlm_history_images=history_images,
                 vlm_history_mask=batch.history_mask,
+                visual_history=batch.visual_history,
+                vlm_prefix_features=batch.observations[self.vlm_feature_key] if self.vlm_feature_key else None,
+                vlm_prefix_mask=batch.observation_masks[self.vlm_feature_key] if self.vlm_feature_key else None,
             ),
             prompts=prompts,
             clean_video=clean_video,
@@ -629,6 +640,7 @@ class NativeTrainer:
                     else ready.action_weight
                 ),
                 action_mask=ready.action_mask,
+                video_mask=ready.video_mask,
                 action_dim_mask=ready.action_dim_mask,
                 has_real_action=ready.has_real_action,
                 semantic_prediction=output.metrics.get("semantic_prediction"),
@@ -2064,6 +2076,10 @@ def _select_ready_batch(
         ),
         observation=ObservationBatch(
             images=select(batch.observation.images),
+            visual_history=(None if batch.observation.visual_history is None
+                            else batch.observation.visual_history.select(indices_tensor)),
+            vlm_prefix_features=(None if batch.observation.vlm_prefix_features is None else select(batch.observation.vlm_prefix_features)),
+            vlm_prefix_mask=(None if batch.observation.vlm_prefix_mask is None else select(batch.observation.vlm_prefix_mask)),
             head_view=select(batch.observation.head_view),
             proprioception=select(batch.observation.proprioception),
             embodiment_id=select(batch.observation.embodiment_id),
@@ -2118,6 +2134,7 @@ def _select_ready_batch(
         clean_video_normalized=batch.clean_video_normalized,
         action_mask=_select_optional(batch.action_mask, mask),
         video_weight=_select_optional(batch.video_weight, mask),
+        video_mask=_select_optional(batch.video_mask, mask),
         action_weight=_select_optional(batch.action_weight, mask),
         action_dim_mask=(
             _select_optional(batch.action_dim_mask, mask)

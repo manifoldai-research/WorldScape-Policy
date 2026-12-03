@@ -38,12 +38,16 @@ class AutoConditioner(nn.Module):
         semantic_gate_only: bool = False,
         semantic_grad_clip_norm: float = 0.5,
         context_length: int | None = None,
+        feature_mode: str = "perception_planning",
     ) -> None:
         super().__init__()
         if max_history_steps <= 0:
             raise ValueError("max_history_steps must be positive")
         if not hasattr(vlm, "encode_planning"):
             raise TypeError("vlm must implement encode_planning(...)")
+        if feature_mode not in {"perception_planning", "joint_t5_vlm"}:
+            raise ValueError("Unknown Auto feature_mode")
+        self.feature_mode = feature_mode
         self.vlm = vlm
         self.token_pooler = token_pooler
         self.projector = projector
@@ -128,12 +132,19 @@ class AutoConditioner(nn.Module):
             "visual_input_range": self.visual_input_range,
             "planning_supervision": planning_supervision,
         }
+        if self.feature_mode == "joint_t5_vlm" and observation.head_view.dtype == torch.uint8:
+            encode_kwargs["visual_input_range"] = "uint8"
         if observation.vlm_history_images is not None:
             encode_kwargs["history_images"] = observation.vlm_history_images
             encode_kwargs["history_mask"] = observation.vlm_history_mask
         if prompts.planning_labels_text is not None:
             encode_kwargs["planning_labels_text"] = prompts.planning_labels_text
-        features = self.vlm.encode_planning(**encode_kwargs)
+        if observation.vlm_prefix_features is not None:
+            if self.feature_mode != "joint_t5_vlm" or planning_supervision:
+                raise ValueError("Cached prefix features require joint_t5_vlm without planning supervision")
+            features = self.vlm.encode_cached(observation.vlm_prefix_features, observation.vlm_prefix_mask)
+        else:
+            features = self.vlm.encode_planning(**encode_kwargs)
         if not isinstance(features, AutoPlanningFeatures):
             raise TypeError(
                 "encode_planning must return AutoPlanningFeatures, "
@@ -149,6 +160,11 @@ class AutoConditioner(nn.Module):
             if features.planning_features.shape[0] != observation.images.shape[0]:
                 raise ValueError("VLM planning batch size does not match observations")
 
+        if self.feature_mode == "joint_t5_vlm":
+            if planning_supervision:
+                raise ValueError("direct_prefix has no planning supervision")
+            from .prefix_condition import build_prefix_condition
+            return build_prefix_condition(self, features, training=training)
         perception = self.token_pooler(features.perception_features)
         planning = features.planning_features
         self._require_matching_token_widths(perception, planning)

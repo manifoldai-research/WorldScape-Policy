@@ -133,6 +133,30 @@ def causal_rope_action_apply_polar(
 
 class CausalWanSelfAttention(nn.Module):
 
+    def _history_prefix_attention(self, q, k, v, prefix_len, action_register_length):
+        """One clean prefix plus one native action block, without teacher forcing."""
+        if prefix_len <= 0:
+            raise ValueError('visual history prefix requires nonempty clean_ctx')
+        prefix = self.attn(q[:, :prefix_len], k[:, :prefix_len], v[:, :prefix_len])
+        main_q, main_k, main_v = q[:, prefix_len:], k[:, prefix_len:], v[:, prefix_len:]
+        if action_register_length is None:
+            main = self._process_clean_image_only(
+                main_q, main_k, main_v, main_q.shape[1] // self.frame_seqlen,
+                clean_ctx_k=k[:, :prefix_len], clean_ctx_v=v[:, :prefix_len],
+            )
+            return torch.cat([prefix, main], dim=1)
+        expected_registers = self.num_action_per_block + self.num_state_per_block
+        image_len = main_q.shape[1] - action_register_length
+        if (action_register_length != expected_registers
+                or image_len != (1 + self.num_frame_per_block) * self.frame_seqlen):
+            raise ValueError('visual history prefix requires exactly one action block')
+        first_end = prefix_len + self.frame_seqlen
+        state_start = q.shape[1] - self.num_state_per_block
+        anchor = self.attn(q[:, prefix_len:first_end], k[:, :first_end], v[:, :first_end])
+        generated = self.attn(q[:, first_end:state_start], k, v)
+        state = self.attn(q[:, state_start:], k[:, state_start:], v[:, state_start:])
+        return torch.cat([prefix, anchor, generated, state], dim=1)
+
     def __init__(self,
                  dim,
                  num_heads,
@@ -143,9 +167,11 @@ class CausalWanSelfAttention(nn.Module):
                  qk_norm=True,
                  eps=1e-6,
                  num_action_per_block=32,
-                 num_state_per_block=1):
+                 num_state_per_block=1,
+                 visual_memory=False):
         assert dim % num_heads == 0
         super().__init__()
+        self.visual_memory = bool(visual_memory)
         self.dim = dim
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
@@ -250,20 +276,20 @@ class CausalWanSelfAttention(nn.Module):
         
         return mask
 
-    def _blockwise_causal_flash_attn(self, q, k, v, frame_seqlen, num_frame_per_block=1, 
-                                       action_horizon=None, state_horizon=None, 
+    def _blockwise_causal_flash_attn(self, q, k, v, frame_seqlen, num_frame_per_block=1,
+                                       action_horizon=None, state_horizon=None,
                                        num_action_per_block=None, num_state_per_block=None,
                                        visualize_mask=False):
         """
         Implement blockwise causal attention using flash_attention.
         Matches the pattern from _prepare_blockwise_causal_attn_mask:
-        
+
         Structure:
         - First image: conditioning only, cannot attend to anything
         - Image blocks: can attend to first image + previous image blocks + current action block + current state block
         - Action blocks: can attend to previous image blocks + current image block + current state block + first image
         - State blocks: conditioning only, cannot attend to anything
-        
+
         Args:
             q, k, v: Query, key, value tensors [B, L, num_heads, head_dim]
             frame_seqlen: Number of tokens per frame
@@ -273,15 +299,15 @@ class CausalWanSelfAttention(nn.Module):
             num_action_per_block: Number of action tokens per block
             num_state_per_block: Number of state tokens per block
             visualize_mask: If True, print the attention mask pattern
-        
+
         Returns:
             Attention output [B, L, num_heads, head_dim]
         """
         b, total_len, n, d = q.shape
-        
+
         # Check if we have action/state tokens
         has_action_state = (action_horizon is not None and state_horizon is not None)
-        
+
         if not has_action_state:
             # OPTIMIZED: Simple blockwise causal attention (without action/state tokens)
             num_frames = total_len // frame_seqlen
@@ -330,13 +356,13 @@ class CausalWanSelfAttention(nn.Module):
         action_len = action_horizon
         state_len = state_horizon
         image_blocks_len = total_len - first_image_len - action_len - state_len
-        
+
         num_image_blocks = image_blocks_len // (num_frame_per_block * frame_seqlen)
         num_action_blocks = action_horizon // num_action_per_block
         num_state_blocks = state_horizon // num_state_per_block
 
         assert num_image_blocks == num_action_blocks == num_state_blocks
-        
+
         # Token ranges
         first_image_start = 0
         first_image_end = first_image_len
@@ -346,7 +372,7 @@ class CausalWanSelfAttention(nn.Module):
         action_end = action_start + action_len
         state_start = action_end
         state_end = state_start + state_len
-        
+
         # Visualize attention mask if requested
         if visualize_mask:
             mask = self._visualize_attention_mask(
@@ -400,17 +426,17 @@ class CausalWanSelfAttention(nn.Module):
                 print(f"Could not save mask image: {e}")
             
             print("="*80 + "\n")
-        
+
         # OPTIMIZED: Pre-allocate output tensor and pre-compute all indices
         output = torch.empty_like(q)
-        
+
         # Process first image (conditioning, can only self-attend)
         output[:, first_image_start:first_image_end] = self.attn(
             q[:, first_image_start:first_image_end],
             k[:, first_image_start:first_image_end],
             v[:, first_image_start:first_image_end]
         )
-        
+
         # Pre-compute all block indices for image blocks
         image_block_starts = [image_blocks_start + i * num_frame_per_block * frame_seqlen for i in range(num_image_blocks)]
         image_block_ends = [image_blocks_start + (i + 1) * num_frame_per_block * frame_seqlen for i in range(num_image_blocks)]
@@ -418,13 +444,13 @@ class CausalWanSelfAttention(nn.Module):
             image_kv_starts = [max(image_blocks_start, end - self.local_attn_size * frame_seqlen) for end in image_block_ends]
         else:
             image_kv_starts = [image_blocks_start] * num_image_blocks
-        
+
         # Pre-compute action and state block indices
         action_block_starts = [action_start + i * num_action_per_block for i in range(num_action_blocks)]
         action_block_ends = [action_start + (i + 1) * num_action_per_block for i in range(num_action_blocks)]
         state_block_starts = [state_start + i * num_state_per_block for i in range(num_state_blocks)]
         state_block_ends = [state_start + (i + 1) * num_state_per_block for i in range(num_state_blocks)]
-        
+
         # Process each image block
         for block_idx in range(num_image_blocks):
             block_start = image_block_starts[block_idx]
@@ -452,7 +478,7 @@ class CausalWanSelfAttention(nn.Module):
             output[:, block_start:block_end] = self.attn(
                 q[:, block_start:block_end], k_context, v_context
             )
-        
+
         # Process each action block
         for block_idx in range(num_action_blocks):
             action_block_start = action_block_starts[block_idx]
@@ -484,7 +510,7 @@ class CausalWanSelfAttention(nn.Module):
             output[:, action_block_start:action_block_end] = self.attn(
                 q[:, action_block_start:action_block_end], k_context, v_context
             )
-        
+
         # Process state blocks (conditioning, can only self-attend)
         for block_idx in range(num_state_blocks):
             state_block_start = state_block_starts[block_idx]
@@ -495,7 +521,7 @@ class CausalWanSelfAttention(nn.Module):
                 k[:, state_block_start:state_block_end],
                 v[:, state_block_start:state_block_end]
             )
-        
+
         return output
 
     def _process_clean_image_only(
@@ -508,16 +534,16 @@ class CausalWanSelfAttention(nn.Module):
         clean_ctx_v=None,
     ):
         """Process clean image blocks with causal attention pattern - OPTIMIZED
-        
+
         First frame: conditioning, cannot attend to anything (self-attention only)
         Block i: attends to first frame + previous blocks (0 to i-1) + current block
-        
+
         OPTIMIZATION: Instead of looping through blocks, we batch process them together
         by using a single flash_attention call with properly structured KV cache.
         """
         block_size = self.frame_seqlen * self.num_frame_per_block
         num_blocks = (clean_frames - 1) // self.num_frame_per_block
-        
+
         if num_blocks == 0:
             # Only first frame - single attention call
             first_k = clean_image_k[:, :self.frame_seqlen]
@@ -530,11 +556,11 @@ class CausalWanSelfAttention(nn.Module):
                 first_k,
                 first_v,
             )
-        
+
         # Pre-allocate output tensor (avoids list append + cat overhead)
         b, total_len, n, d = clean_image_q.shape
         output = torch.empty_like(clean_image_q)
-        
+
         # First frame: conditioning, self-attention only
         first_k = clean_image_k[:, :self.frame_seqlen]
         first_v = clean_image_v[:, :self.frame_seqlen]
@@ -546,7 +572,7 @@ class CausalWanSelfAttention(nn.Module):
             first_k,
             first_v,
         )
-        
+
         # OPTIMIZATION: Process all blocks together with causal masking
         # For global attention (no local_attn_size), we can process all blocks in one call
         if self.local_attn_size == -1 and clean_ctx_k is None:
@@ -594,30 +620,30 @@ class CausalWanSelfAttention(nn.Module):
                 v_context = torch.cat(v_parts, dim=1)
                 
                 output[:, block_start:block_end] = self.attn(q_block, k_context, v_context)
-        
+
         return output
     
     def _process_state_blocks(self, state_q, state_k, state_v, state_horizon):
         """Process state blocks: self-attention only - OPTIMIZED
-        
+
         OPTIMIZATION: State blocks only do self-attention within each block.
         Instead of looping, we can process all blocks in a single call with block-diagonal masking,
         or even simpler: just one attention call since they're independent.
         """
         num_blocks = state_horizon // self.num_state_per_block
-        
+
         if num_blocks == 1:
             # Single block - one attention call
             return self.attn(state_q, state_k, state_v)
-        
+
         # OPTIMIZATION: Since each state block only attends to itself (no cross-block attention),
         # we can process all blocks in a single batched call. Flash attention will handle this
         # efficiently. The blocks are independent, so this is safe.
         # Alternative: reshape and process as separate batch items
-        
+
         # Pre-allocate output
         output = torch.empty_like(state_q)
-        
+
         # Process all blocks (keeping loop for now due to block-diagonal pattern)
         # This could be further optimized with custom masking
         for block_idx in range(num_blocks):
@@ -629,7 +655,7 @@ class CausalWanSelfAttention(nn.Module):
                 state_k[:, state_block_start:state_block_end],
                 state_v[:, state_block_start:state_block_end]
             )
-        
+
         return output
     
     def _process_noisy_image_blocks(self, noisy_image_q, noisy_image_k, noisy_image_v,
@@ -638,18 +664,18 @@ class CausalWanSelfAttention(nn.Module):
                                      half_frames, action_horizon, state_horizon,
                                      clean_ctx_k=None, clean_ctx_v=None):
         """Process noisy image blocks with teacher forcing pattern - OPTIMIZED
-        
+
         First frame: conditioning, cannot attend to anything (self-attention only)
         Block i: attends to action[i] + state[i] + first_clean_frame + clean_blocks[0:i] + current_noisy_block
-        
+
         OPTIMIZATION: Pre-allocate output, pre-compute indices, reduce memory allocations
         """
         block_size = self.frame_seqlen * self.num_frame_per_block
         num_blocks = (half_frames - 1) // self.num_frame_per_block
-        
+
         # Pre-allocate output tensor
         output = torch.empty_like(noisy_image_q)
-        
+
         # First noisy frame: conditioning, self-attention only
         first_k = noisy_image_k[:, :self.frame_seqlen]
         first_v = noisy_image_v[:, :self.frame_seqlen]
@@ -661,10 +687,10 @@ class CausalWanSelfAttention(nn.Module):
             first_k,
             first_v,
         )
-        
+
         if num_blocks == 0:
             return output
-        
+
         # Pre-compute all block indices to reduce loop overhead
         noisy_block_starts = [self.frame_seqlen + i * block_size for i in range(num_blocks)]
         noisy_block_ends = [min(start + block_size, noisy_image_q.shape[1]) for start in noisy_block_starts]
@@ -673,7 +699,7 @@ class CausalWanSelfAttention(nn.Module):
         action_block_ends = [start + self.num_action_per_block for start in action_block_starts]
         state_block_starts = [i * self.num_state_per_block for i in range(num_blocks)]
         state_block_ends = [start + self.num_state_per_block for start in state_block_starts]
-        
+
         # Process noisy image blocks
         for block_idx in range(num_blocks):
             noisy_start = noisy_block_starts[block_idx]
@@ -708,7 +734,7 @@ class CausalWanSelfAttention(nn.Module):
             v_context = torch.cat(v_parts, dim=1)
             
             output[:, noisy_start:noisy_end] = self.attn(q_block, k_context, v_context)
-        
+
         return output
     
     def _process_noisy_action_blocks(self, noisy_action_q, noisy_action_k, noisy_action_v,
@@ -718,20 +744,20 @@ class CausalWanSelfAttention(nn.Module):
                                       half_frames, action_horizon, state_horizon,
                                       clean_ctx_k=None, clean_ctx_v=None):
         """Process noisy action blocks with teacher forcing pattern - OPTIMIZED
-        
+
         First action (for first frame): cannot attend to anything (self-attention only)
         Action block i: attends to first_clean_frame + clean_blocks[0:i] + noisy_image[i] + action[i] + state[i]
-        
+
         OPTIMIZATION: Pre-allocate output, pre-compute indices, reduce memory allocations
         """
         num_blocks = (half_frames - 1) // self.num_frame_per_block
-        
+
         if num_blocks == 0:
             return torch.empty_like(noisy_action_q)
-        
+
         # Pre-allocate output tensor
         output = torch.empty_like(noisy_action_q)
-        
+
         # Pre-compute all block indices
         action_block_starts = [i * self.num_action_per_block for i in range(num_blocks)]
         action_block_ends = [start + self.num_action_per_block for start in action_block_starts]
@@ -740,7 +766,7 @@ class CausalWanSelfAttention(nn.Module):
         noisy_image_block_ends = [start + self.frame_seqlen * self.num_frame_per_block for start in noisy_image_block_starts]
         state_block_starts = [i * self.num_state_per_block for i in range(num_blocks)]
         state_block_ends = [start + self.num_state_per_block for start in state_block_starts]
-        
+
         # Process noisy action blocks
         for block_idx in range(num_blocks):
             action_start = action_block_starts[block_idx]
@@ -775,7 +801,7 @@ class CausalWanSelfAttention(nn.Module):
             v_context = torch.cat(v_parts, dim=1)
             
             output[:, action_start:action_end] = self.attn(q_block, k_context, v_context)
-        
+
         return output
 
     def forward(
@@ -791,6 +817,7 @@ class CausalWanSelfAttention(nn.Module):
         clean_ctx_len: int = 0,
         clean_ctx_freqs: torch.Tensor | None = None,
         permanent_ctx_len: int = 0,
+        teacher_forcing_clean_length: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         r"""
         Args:
@@ -808,7 +835,6 @@ class CausalWanSelfAttention(nn.Module):
             return q, k, v
 
         q, k, v = qkv_fn(x)
-
         updated_kv_cache: torch.Tensor | None = None
 
         if kv_cache is None:
@@ -816,13 +842,23 @@ class CausalWanSelfAttention(nn.Module):
                 # Teacher forcing training.
                 action_len = action_register_length if action_register_length is not None else 0
                 image_pair_len = s - clean_ctx_len - action_len
-                if image_pair_len < 0 or image_pair_len % 2 != 0:
+                if teacher_forcing_clean_length is not None:
+                    clean_length = teacher_forcing_clean_length
+                    noisy_length = image_pair_len - clean_length
+                    if (clean_length != self.frame_seqlen
+                            or noisy_length != (1 + self.num_frame_per_block) * self.frame_seqlen
+                            or action_len != self.num_action_per_block + self.num_state_per_block
+                            ):
+                        raise ValueError('Compact teacher forcing requires one action block')
+                elif image_pair_len < 0 or image_pair_len % 2 != 0:
                     raise ValueError(
                         "Invalid teacher-forcing sequence layout. Expected "
                         "[clean_ctx][clean_img][noisy_img][action/state]. "
                         f"Got total={s}, clean_ctx_len={clean_ctx_len}, action_register_length={action_len}."
                     )
-                half_seq_len = image_pair_len // 2
+                else:
+                    clean_length = noisy_length = image_pair_len // 2
+                half_seq_len = clean_length
                 clean_start = clean_ctx_len
                 noisy_start = clean_start + half_seq_len
 
@@ -870,14 +906,14 @@ class CausalWanSelfAttention(nn.Module):
                 # rope should be same for clean and noisy parts
                 rq_context = rope_action_apply(
                     x=q_context,
-                    freqs=freqs,
+                    freqs=freqs[:clean_length],
                     freqs_action=freqs_action,
                     freqs_state=freqs_state,
                     action_register_length=None,
                 ).type_as(v)
                 rk_context = rope_action_apply(
                     x=k_context,
-                    freqs=freqs,
+                    freqs=freqs[:clean_length],
                     freqs_action=freqs_action,
                     freqs_state=freqs_state,
                     action_register_length=None,
@@ -909,30 +945,30 @@ class CausalWanSelfAttention(nn.Module):
 
                 roped_query = torch.cat(roped_query, dim=1)
                 roped_key = torch.cat(roped_key, dim=1)
-                
+
                 if action_register_length is not None:
                     # Teacher forcing structure:
                     # Clean half: [image tokens only]
                     # Noisy half: [image tokens][action tokens][state tokens]
                     # Causality only applies to image blocks!
-                    
+
                     # Clean half contains ONLY image tokens
                     clean_image_seq_len = half_seq_len
                     clean_frames = clean_image_seq_len // self.frame_seqlen
-                    
+
                     # Noisy half contains image + action + state tokens
-                    noisy_image_seq_len = half_seq_len
+                    noisy_image_seq_len = noisy_length
                     noisy_frames = noisy_image_seq_len // self.frame_seqlen
                     num_image_blocks = (noisy_frames - 1) // self.num_frame_per_block
                     action_horizon = num_image_blocks * self.num_action_per_block
                     state_horizon = num_image_blocks * self.num_state_per_block
-                    
+
                     # Block layout must match actual register length. For 5B use 320x176 so latent frame_seqlen=55.
                     expected_seq_len = clean_ctx_len + half_seq_len + noisy_image_seq_len + action_horizon + state_horizon
                     if roped_query.shape[1] != expected_seq_len:
                         raise ValueError(
                             "Sequence length does not match block layout. "
-                            "For 5B use 320x176 (for example, set image_resolution_width=320 and image_resolution_height=176). "
+                            "For 5B use 320x176 (e.g. data=dreamzero/droid_relative_wan22 or image_resolution_width=320, image_resolution_height=176). "
                             f"Got noisy_frames={noisy_frames}, num_image_blocks={num_image_blocks}, "
                             f"clean_ctx_len={clean_ctx_len}, action_register_length={action_register_length}. "
                             "Ensure (noisy_frames - 1) // num_frame_per_block >= 1 and register length equals "
@@ -940,7 +976,9 @@ class CausalWanSelfAttention(nn.Module):
                         )
 
 
-                    
+
+                    # FPA requests need the explicit query/key intermediates below.
+
                     # Split clean and noisy parts
                     # Clean: [image tokens only]
                     clean_ctx_q = roped_query[:, :clean_ctx_len]
@@ -1030,7 +1068,7 @@ class CausalWanSelfAttention(nn.Module):
                     noisy_q = roped_query[:, noisy_start:]
                     noisy_k = roped_key[:, noisy_start:]
                     noisy_v = v[:, noisy_start:]
-                    
+
                     # Process clean frames with blockwise causal attention.
                     x_clean = self._process_clean_image_only(
                         clean_q,
@@ -1042,7 +1080,7 @@ class CausalWanSelfAttention(nn.Module):
                     )
                     if clean_ctx_len > 0:
                         clean_ctx_outputs = self.attn(clean_ctx_q, clean_ctx_k, clean_ctx_v)
-                    
+
                     # Process noisy frames: attend to all clean frames + themselves
                     full_k_parts = []
                     full_v_parts = []
@@ -1054,7 +1092,7 @@ class CausalWanSelfAttention(nn.Module):
                     full_k = torch.cat(full_k_parts, dim=1)
                     full_v = torch.cat(full_v_parts, dim=1)
                     x_noisy = self.attn(noisy_q, full_k, full_v)
-                    
+
                     if clean_ctx_len > 0:
                         x = torch.cat([clean_ctx_outputs, x_clean, x_noisy], dim=1)
                     else:
@@ -1129,13 +1167,18 @@ class CausalWanSelfAttention(nn.Module):
 
                 # Use blockwise causal flash attention without massive padding
                 visualize = False
-                x = self._blockwise_causal_flash_attn(
-                    roped_query, roped_key, v, self.frame_seqlen, self.num_frame_per_block,
-                    action_horizon=action_horizon,
-                    state_horizon=state_horizon,
-                    num_action_per_block=self.num_action_per_block if action_register_length else None,
-                    num_state_per_block=self.num_state_per_block if action_register_length else None,
-                    visualize_mask=visualize)
+                if self.visual_memory:
+                    x = self._history_prefix_attention(
+                        roped_query, roped_key, v, clean_ctx_len, action_register_length,
+                    )
+                else:
+                    x = self._blockwise_causal_flash_attn(
+                        roped_query, roped_key, v, self.frame_seqlen, self.num_frame_per_block,
+                        action_horizon=action_horizon,
+                        state_horizon=state_horizon,
+                        num_action_per_block=self.num_action_per_block if action_register_length else None,
+                        num_state_per_block=self.num_state_per_block if action_register_length else None,
+                        visualize_mask=visualize)
 
         else:
             action_state_index = (current_start_frame - 1) // self.num_frame_per_block
@@ -1271,6 +1314,13 @@ class CausalWanSelfAttention(nn.Module):
                     state_value,
                 )
                 x = torch.cat([image_action_output, state_output], dim=1)
+            elif self.visual_memory and clean_ctx_len:
+                prefix_output = self.attn(
+                    roped_query[:, :clean_ctx_len],
+                    new_k[:, :clean_ctx_len], new_v[:, :clean_ctx_len],
+                )
+                main_output = self.attn(roped_query[:, clean_ctx_len:], new_k, new_v)
+                x = torch.cat([prefix_output, main_output], dim=1)
             else:
                 x = self.attn(
                     roped_query,
@@ -1301,7 +1351,8 @@ class CausalWanAttentionBlock(nn.Module):
                  cross_attn_norm=False,
                  eps=1e-6,
                  num_action_per_block=32,
-                 num_state_per_block=1):
+                 num_state_per_block=1,
+                 visual_memory=False):
         super().__init__()
         self.dim = dim
         self.ffn_dim = ffn_dim
@@ -1324,6 +1375,7 @@ class CausalWanAttentionBlock(nn.Module):
             eps=eps,
             num_action_per_block=num_action_per_block,
             num_state_per_block=num_state_per_block,
+            visual_memory=visual_memory,
         )
         self.norm3 = WanLayerNorm(
             dim, eps,
@@ -1358,6 +1410,8 @@ class CausalWanAttentionBlock(nn.Module):
         clean_ctx_freqs: torch.Tensor | None = None,
         num_img_tokens: int = 0,
         permanent_ctx_len: int = 0,
+        teacher_forcing_clean_length: int | None = None,
+        context_lens=None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         r"""
         Args:
@@ -1382,7 +1436,10 @@ class CausalWanAttentionBlock(nn.Module):
         e = tuple(aligned)
 
         # self-attention
-        y, updated_kv_cache = self.self_attn(
+        compact_kwargs = {}
+        if teacher_forcing_clean_length is not None:
+            compact_kwargs['teacher_forcing_clean_length'] = teacher_forcing_clean_length
+        attention_output = self.self_attn(
             x=(self.norm1(x) * (1 + e[1].squeeze(2)) + e[0].squeeze(2)),
             freqs=freqs,
             freqs_action=freqs_action,
@@ -1394,12 +1451,15 @@ class CausalWanAttentionBlock(nn.Module):
             clean_ctx_len=clean_ctx_len,
             clean_ctx_freqs=clean_ctx_freqs,
             permanent_ctx_len=permanent_ctx_len,
+            **compact_kwargs,
         )
+        y, updated_kv_cache = attention_output
         x = x + (y * e[2].squeeze(2))
 
         # cross-attention & ffn function
         def cross_attn_ffn(x, context, e, num_img_tokens):
-            x = x + self.cross_attn(self.norm3(x), context, num_img_tokens=num_img_tokens)
+            x = x + self.cross_attn(self.norm3(x), context, num_img_tokens=num_img_tokens,
+                                    **({"context_lens": context_lens} if context_lens is not None else {}))
             y = self.ffn(
                 (self.norm2(x) * (1 + e[4].squeeze(2)) + e[3].squeeze(2))
             )
@@ -1462,6 +1522,25 @@ class CausalWanModel(ModelMixin, ConfigMixin):
     _no_split_modules = ['WanAttentionBlock']
     _supports_gradient_checkpointing = True
 
+    def _history_prefix_frames(self, clean_ctx, video):
+        """Validate the opt-in native history geometry without changing legacy calls."""
+        if not self.visual_memory:
+            return 0
+        if clean_ctx is None or clean_ctx.ndim != 5 or clean_ctx.shape[2] <= 0:
+            raise ValueError('visual history prefix requires nonempty clean_ctx [B,C,T,H,W]')
+        if (video.ndim != 5 or clean_ctx.shape[:2] != video.shape[:2]
+                or clean_ctx.shape[3:] != video.shape[3:]):
+            raise ValueError('history clean_ctx must match the current video batch, channels and spatial grid')
+        if any(size % patch for size, patch in zip(clean_ctx.shape[2:], self.patch_size)):
+            raise ValueError('history clean_ctx geometry must divide patch_size')
+        return clean_ctx.shape[2] // self.patch_size[0]
+
+    def _prepare_teacher_forcing_blocks(self, x, kwargs, clean_image_length):
+        """Optionally drop clean future copies unused by one-chunk supervision."""
+        from .single_chunk import compact_clean_future
+
+        return compact_clean_future(self, x, kwargs, clean_image_length)
+
     @register_to_config
     def __init__(self,
                  model_type='t2v',
@@ -1481,7 +1560,7 @@ class CausalWanModel(ModelMixin, ConfigMixin):
                  qk_norm=True,
                  cross_attn_norm=True,
                  eps=1e-6,
-                 num_frame_per_block=1, 
+                 num_frame_per_block=1,
                  action_dim=32,
                  num_registers=8,
                  max_state_dim=64,
@@ -1491,11 +1570,19 @@ class CausalWanModel(ModelMixin, ConfigMixin):
                  num_action_per_block=32,
                  num_state_per_block=1,
                  concat_first_frame_latent=True,
+                 gradient_checkpointing=True,
+                 gradient_checkpointing_skip_last: int = 0,
+                 visual_memory=False,
+                 prune_single_chunk_clean_future=False,
                  **kwargs):
         r"""
         Initialize the diffusion model backbone.
 
         Args:
+            gradient_checkpointing (`bool`, *optional*, defaults to True):
+                Recompute transformer blocks during backward to reduce activation memory.
+            gradient_checkpointing_skip_last (`int`, *optional*, defaults to 0):
+                Keep activations for the final N blocks instead of recomputing them.
             concat_first_frame_latent (`bool`, *optional*, defaults to True):
                 If True, concat [x; y] before patch_embedding (14B I2V style). If False, latent only (5B pretrained style; first-frame via CLIP).
             model_type (`str`, *optional*, defaults to 't2v'):
@@ -1553,7 +1640,19 @@ class CausalWanModel(ModelMixin, ConfigMixin):
         self.out_dim = out_dim
         self.num_heads = num_heads
         self.num_layers = num_layers
+        if (type(gradient_checkpointing_skip_last) is not int
+                or not 0 <= gradient_checkpointing_skip_last <= num_layers):
+            raise ValueError('gradient_checkpointing_skip_last must be an integer in [0, num_layers]')
+        self.gradient_checkpointing_skip_last = gradient_checkpointing_skip_last
         self.max_chunk_size = int(max_chunk_size)
+        if type(visual_memory) is not bool:
+            raise ValueError('visual_memory must be bool')
+        if not isinstance(prune_single_chunk_clean_future, bool):
+            raise ValueError('prune_single_chunk_clean_future must be a boolean')
+        self.prune_single_chunk_clean_future = prune_single_chunk_clean_future
+        self.visual_memory = bool(visual_memory)
+        if self.visual_memory and (self.max_chunk_size != 1 or patch_size[0] != 1):
+            raise ValueError('visual history prefix requires max_chunk_size=1 and temporal patch size 1')
         self.local_attn_size = max_chunk_size * num_frame_per_block + 1 if max_chunk_size != -1 else -1
         self.qk_norm = qk_norm
         self.cross_attn_norm = cross_attn_norm
@@ -1605,7 +1704,8 @@ class CausalWanModel(ModelMixin, ConfigMixin):
         self.blocks = nn.ModuleList([
             CausalWanAttentionBlock(cross_attn_type, dim, ffn_dim, num_heads, frame_seqlen,
                                     self.local_attn_size, sink_size, num_frame_per_block, qk_norm, cross_attn_norm, eps,
-                                    num_action_per_block, num_state_per_block)
+                                    num_action_per_block, num_state_per_block, visual_memory,
+                                    )
             for _ in range(num_layers)
         ])
 
@@ -1629,7 +1729,7 @@ class CausalWanModel(ModelMixin, ConfigMixin):
         # initialize weights
         self.init_weights()
 
-        self.gradient_checkpointing = True
+        self.gradient_checkpointing = bool(gradient_checkpointing)
         self.independent_first_frame = False if self.num_frame_per_block == 1 else True
 
     def set_image_parallel_context(self, context: Any | None) -> None:
@@ -1652,16 +1752,16 @@ class CausalWanModel(ModelMixin, ConfigMixin):
         """
         We will divide the token sequence into the following format:
         [first image (conditioning)] [image blocks] [action blocks] [state blocks]
-        
+
         Structure:
         - First image: conditioning only, cannot attend to anything
         - Image blocks: can attend to first image + previous image block + current action block + current state block
         - Action blocks: can attend to previous image block + current image block + current state block
         - State blocks: conditioning only, cannot attend to anything
-        
+
         Block alignment:
         - num_image_blocks = (num_frames - 1) // num_frame_per_block
-        - num_action_blocks = action_horizon // num_action_per_block  
+        - num_action_blocks = action_horizon // num_action_per_block
         - num_state_blocks = state_horizon // num_state_per_block
         - num_image_blocks = num_action_blocks + 1 = num_state_blocks + 1
         """
@@ -1669,27 +1769,27 @@ class CausalWanModel(ModelMixin, ConfigMixin):
         num_image_blocks = (num_frames - 1) // num_frame_per_block
         num_action_blocks = action_horizon // num_action_per_block
         num_state_blocks = state_horizon // num_state_per_block
-        
+
         # Verify the relationship: num_image_blocks = num_action_blocks + 1 = num_state_blocks + 1
         assert num_image_blocks == num_action_blocks, \
             f"image_blocks mismatch: {num_image_blocks} != {num_action_blocks}"
         assert num_image_blocks == num_state_blocks, \
             f"image_blocks mismatch: {num_image_blocks} != {num_state_blocks}"
-        
+
         # Token ranges
         first_image_len = frame_seqlen  # First image (conditioning)
         image_blocks_len = num_image_blocks * num_frame_per_block * frame_seqlen
         action_len = action_horizon
         state_len = state_horizon
         total_length = first_image_len + image_blocks_len + action_len + state_len
-        
+
         # print("total_length", total_length, first_image_len, image_blocks_len, action_len, state_len)
         # Padding to multiple of 128
         # padded_length = math.ceil(total_length / 128) * 128 - total_length
         padded_length = math.ceil((local_attn_size * frame_seqlen + (local_attn_size - 1) + 32 * (local_attn_size - 1))/128) * 128 - total_length
         total_padded_length = total_length + padded_length
         # print("total_padded_length", total_padded_length, total_length, padded_length)
-        
+
         # Define token ranges for each modality
         first_image_start = 0
         first_image_end = first_image_len
@@ -1699,34 +1799,34 @@ class CausalWanModel(ModelMixin, ConfigMixin):
         action_end = action_start + action_len
         state_start = action_end
         state_end = state_start + state_len
-        
+
         # Precompute block indices for each token
         block_indices = torch.zeros(total_padded_length, device=device, dtype=torch.long)
-        
+
         # First image gets special block index -1 (conditioning, cannot attend to anything)
         block_indices[first_image_start:first_image_end] = -1
-        
+
         # Assign block indices for image blocks (0 to num_image_blocks-1)
         for block_idx in range(num_image_blocks):
             start_idx = image_blocks_start + block_idx * num_frame_per_block * frame_seqlen
             end_idx = image_blocks_start + (block_idx + 1) * num_frame_per_block * frame_seqlen
             block_indices[start_idx:end_idx] = block_idx
-        
+
         # Assign block indices for action tokens (0 to num_action_blocks-1)
         for block_idx in range(num_action_blocks):
             start_idx = action_start + block_idx * num_action_per_block
             end_idx = action_start + (block_idx + 1) * num_action_per_block
             block_indices[start_idx:end_idx] = block_idx
-        
+
         # Assign block indices for state tokens (0 to num_state_blocks-1)
         for block_idx in range(num_state_blocks):
             start_idx = state_start + block_idx * num_state_per_block
             end_idx = state_start + (block_idx + 1) * num_state_per_block
             block_indices[start_idx:end_idx] = block_idx
-        
+
         # Padding tokens get block index of last block + 1 (won't attend to anything)
         block_indices[total_length:] = num_image_blocks
-        
+
         def attention_mask(b, h, q_idx, kv_idx):
             # Self-attention
             self_attn = (q_idx == kv_idx)
@@ -1769,14 +1869,14 @@ class CausalWanModel(ModelMixin, ConfigMixin):
             
             # Combine all masks
             return self_attn | first_image_mask | image_block_mask | action_mask | state_mask
-        
+
         block_mask = create_block_mask(
             attention_mask, B=None, H=None, 
             Q_LEN=total_padded_length,
             KV_LEN=total_padded_length, 
             _compile=False, device=device
         )
-        
+
         if not dist.is_initialized() or dist.get_rank() == 0:
             print(f"Created blockwise causal attention mask:")
             print(f"  first_image_tokens={first_image_len} (conditioning)")
@@ -1804,7 +1904,7 @@ class CausalWanModel(ModelMixin, ConfigMixin):
                     print(" ".join(str(int(v)) for v in row))
             except Exception as err:
                 print("[warn] Failed to materialize block mask preview:", err)
-        
+
         return block_mask
 
     @staticmethod
@@ -1990,6 +2090,7 @@ class CausalWanModel(ModelMixin, ConfigMixin):
         clean_ctx_freqs: torch.Tensor | None = None,
         num_img_tokens: int = 0,
         permanent_ctx_len: int = 0,
+        context_lens=None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, list[torch.Tensor]]:
         r"""
         Forward pass through the diffusion model blocks.
@@ -2057,7 +2158,7 @@ class CausalWanModel(ModelMixin, ConfigMixin):
 
         # context
         context = self.text_embedding(context)
-        
+
         num_img_tokens = 0
         if clip_feature is not None:
             num_img_tokens = clip_feature.shape[1]
@@ -2077,6 +2178,7 @@ class CausalWanModel(ModelMixin, ConfigMixin):
                     freqs=freqs,
                     freqs_action=self.freqs_action,
                     freqs_state=self.freqs_state,
+                    **({"context_lens": context_lens} if context_lens is not None else {}),
                     context=context,
                     action_register_length=action_register_length,
                     kv_cache=current_kv_cache,
@@ -2220,6 +2322,7 @@ class CausalWanModel(ModelMixin, ConfigMixin):
         embodiment_id=None,
         clean_ctx=None,
         permanent_ctx_len: int = 0,
+        context_lens=None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, list[torch.Tensor]]:
         r"""
         Run the diffusion model with kv caching.
@@ -2252,6 +2355,24 @@ class CausalWanModel(ModelMixin, ConfigMixin):
             List[Tensor]:
                 List of denoised video tensors with original input shapes [C_out, F, H / 8, W / 8]
         """      
+        history_frames = self._history_prefix_frames(clean_ctx, x)
+        if self.visual_memory:
+            expected_prefix_len = (
+                history_frames * (clean_ctx.shape[3] // self.patch_size[1])
+                * (clean_ctx.shape[4] // self.patch_size[2])
+            )
+            if permanent_ctx_len != expected_prefix_len:
+                raise ValueError('history permanent_ctx_len must preserve every history prefix token')
+            cache_lengths = [cache.shape[2] for cache in kv_cache]
+            if not cache_lengths or len(set(cache_lengths)) != 1:
+                raise ValueError('history requires matching per-layer KV cache lengths')
+            if cache_lengths[0] == 0:
+                if current_start_frame != 0 or x.shape[2] != 1 or action is not None:
+                    raise ValueError('history first prefill must contain only the current anchor at local frame 0')
+            elif cache_lengths[0] < expected_prefix_len + self.frame_seqlen or current_start_frame == 0:
+                raise ValueError('history cached inference requires its complete prefix, anchor and a nonzero local frame')
+            if current_start_frame + x.shape[2] > 1 + self.num_frame_per_block:
+                raise ValueError('visual history prefix requires a fresh cache for each action chunk')
         if self.model_type == 'i2v':
             assert clip_feature is not None and y is not None
         # assert context.shape[1] == self.text_len
@@ -2266,7 +2387,7 @@ class CausalWanModel(ModelMixin, ConfigMixin):
 
         freqs = self._create_freqs(
             grid_size=grid_size,
-            start_frame=current_start_frame,
+            start_frame=current_start_frame + history_frames,
         )
         clean_ctx_freqs = None
         include_clean_ctx = (
@@ -2291,6 +2412,7 @@ class CausalWanModel(ModelMixin, ConfigMixin):
             seq_len=seq_len,
             freqs=freqs,
             timestep=timestep,
+            **({"context_lens": context_lens} if context_lens is not None else {}),
             context=context,
             clip_feature=clip_feature,
             embodiment_id=embodiment_id,
@@ -2330,6 +2452,7 @@ class CausalWanModel(ModelMixin, ConfigMixin):
         state=None,
         embodiment_id=None,
         clean_ctx=None,
+        context_lens=None,
     ):
         r"""
         Forward pass through the diffusion model
@@ -2352,6 +2475,9 @@ class CausalWanModel(ModelMixin, ConfigMixin):
             List[Tensor]:
                 List of denoised video tensors with original input shapes [C_out, F, H / 8, W / 8]
         """
+        history_frames = self._history_prefix_frames(clean_ctx, x)
+        if self.visual_memory and x.shape[2] not in (1, 1 + self.num_frame_per_block):
+            raise ValueError('visual history prefix requires exactly one local video/action chunk')
         if self.model_type == 'i2v':
             assert clip_feature is not None and y is not None
 
@@ -2365,7 +2491,7 @@ class CausalWanModel(ModelMixin, ConfigMixin):
         grid_size = torch.tensor(x.shape[2:], dtype=torch.long)
         freqs = self._create_freqs(
             grid_size=grid_size,
-            start_frame=0,
+            start_frame=history_frames,
         )
 
         x = x.flatten(start_dim=2).transpose(1, 2)
@@ -2451,10 +2577,10 @@ class CausalWanModel(ModelMixin, ConfigMixin):
             )
             clean_ctx = clean_ctx.flatten(start_dim=2).transpose(1, 2)
             clean_ctx_len = clean_ctx.shape[1]
-            
+
             x = torch.cat([clean_ctx, x], dim=1)
 
-            if aug_t is None:
+            if self.visual_memory or aug_t is None:
                 aug_t_ctx = torch.zeros(
                     B,
                     clean_ctx_len,
@@ -2489,11 +2615,16 @@ class CausalWanModel(ModelMixin, ConfigMixin):
             freqs_action=self.freqs_action,
             freqs_state=self.freqs_state,
             action_register_length=action_register_length,
+            **({"context_lens": context_lens} if context_lens is not None else {}),
             context=context,
             is_tf=clean_x is not None,
             clean_ctx_len=clean_ctx.shape[1] if clean_ctx is not None else 0,
             clean_ctx_freqs=clean_ctx_freqs,
             num_img_tokens=num_img_tokens,
+        )
+
+        x, kwargs, output_clean_prefix_length = self._prepare_teacher_forcing_blocks(
+            x, kwargs, clean_x.shape[1] if clean_x is not None else 0,
         )
 
         def create_custom_forward(module):
@@ -2503,8 +2634,12 @@ class CausalWanModel(ModelMixin, ConfigMixin):
                 return outputs
             return custom_forward
 
-        for block in self.blocks:
-            if torch.is_grad_enabled() and self.gradient_checkpointing:
+        for layer_idx, block in enumerate(self.blocks):
+            checkpoint_this_block = (
+                torch.is_grad_enabled() and self.gradient_checkpointing
+                and layer_idx < len(self.blocks) - self.gradient_checkpointing_skip_last
+            )
+            if checkpoint_this_block:
                 x = torch.utils.checkpoint.checkpoint(
                     create_custom_forward(block),
                     x, **kwargs,
@@ -2522,7 +2657,7 @@ class CausalWanModel(ModelMixin, ConfigMixin):
         if clean_ctx is not None:
             prefix_len += clean_ctx.shape[1]
         if clean_x is not None:
-            prefix_len += clean_x.shape[1]
+            prefix_len += output_clean_prefix_length
         if prefix_len:
             x = x[:, prefix_len:]
 

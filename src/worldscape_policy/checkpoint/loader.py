@@ -532,6 +532,12 @@ def _discover_native_artifacts(directory: Path) -> list[str]:
     paths.update(path.name for path in directory.glob("*.safetensors") if path.is_file())
     if (directory / "config.json").exists():
         paths.add("config.json")
+    processor = directory / "qwen_processor"
+    if processor.is_dir():
+        for file in processor.iterdir():
+            if file.is_symlink() or not file.is_file():
+                raise ValueError("Invalid bundled Qwen processor asset")
+            paths.add(file.relative_to(directory).as_posix())
     return sorted(paths)
 
 

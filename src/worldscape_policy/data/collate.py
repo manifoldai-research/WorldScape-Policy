@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from worldscape_policy.memory.visual.history import collate_histories
+
 from collections.abc import Sequence
 
 import torch
@@ -108,6 +110,7 @@ class NativeTrainingCollator:
         modes = tuple(sample.mode for sample in samples)
         condition_modes = tuple(sample.condition_mode for sample in samples)
         batch = TrainingBatch(
+            visual_history=collate_histories([sample.visual_history for sample in samples]),
             episode_ids=tuple(sample.episode_id for sample in samples),
             event_ids=tuple(sample.event_id for sample in samples),
             observations=observations,

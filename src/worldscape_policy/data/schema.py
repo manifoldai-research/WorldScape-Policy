@@ -2,12 +2,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
 from torch import Tensor
 
 from worldscape_policy.types import InteractionMode
+
+if TYPE_CHECKING:
+    from worldscape_policy.memory.visual.history import CausalVisualHistory
 
 
 class ConditionMode(str, Enum):
@@ -100,8 +104,13 @@ class EventSample:
     robot_state_valid_mask: np.ndarray | None = None
     source_indices: dict[str, np.ndarray] | None = None
     provenance: dict[str, object] = field(default_factory=dict)
+    visual_history: CausalVisualHistory | None = None
 
     def validate(self) -> None:
+        if self.visual_history is not None:
+            self.visual_history.validate()
+            if self.visual_history.episode_ids != (self.episode_id,):
+                raise ValueError("history must belong to the sample episode")
         if not self.episode_id:
             raise ValueError("episode_id must be non-empty")
         if not self.event_id:
@@ -243,6 +252,7 @@ class TransformedEventSample:
     robot_state_valid_mask: Tensor | None = None
     source_indices: dict[str, Tensor] | None = None
     provenance: dict[str, object] = field(default_factory=dict)
+    visual_history: CausalVisualHistory | None = None
 
 
 @dataclass
@@ -281,6 +291,7 @@ class TrainingBatch:
     action_dim_mask: Tensor | None = None
     has_real_action: Tensor | None = None
     metadata: dict[str, object] = field(default_factory=dict)
+    visual_history: CausalVisualHistory | None = None
 
     @property
     def batch_size(self) -> int:
@@ -288,6 +299,10 @@ class TrainingBatch:
 
     def validate(self) -> None:
         batch_size = self.batch_size
+        if self.visual_history is not None:
+            self.visual_history.validate()
+            if self.visual_history.episode_ids != self.episode_ids:
+                raise ValueError("history episodes must match training batch")
         if batch_size == 0:
             raise ValueError("TrainingBatch cannot be empty")
         for name, values in (

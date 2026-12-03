@@ -735,8 +735,11 @@ def _build_sample(
     ctx_head_only: bool,
     wo_norm: bool,
     use_native_history_sampler: bool = False,
+    temporal_pad_tail: bool = False,
 ) -> EventSample:
     profile_start = time.perf_counter()
+    if temporal_pad_tail and not temporal_packing:
+        raise ValueError("tail padding requires temporal packing")
     if action_horizon <= 0:
         raise ValueError("action_horizon must be positive")
     is_exec = _first(arrays, ("meta.is_exec", "is_exec"))
@@ -812,7 +815,9 @@ def _build_sample(
     source_indices: dict[str, np.ndarray] | None = None
     if temporal_packing:
         packed = LanguageTemporalPacker(
-            max_chunk_size=max_chunk_size, chunk_size=action_horizon
+            max_chunk_size=max_chunk_size,
+            chunk_size=action_horizon,
+            pad_tail=temporal_pad_tail,
         ).indices(
             temporal_anchor_index,
             packing_labels,
@@ -1028,7 +1033,12 @@ def _build_sample(
             ),
             has_real_action=has_real_action,
             source_indices=source_indices,
+            action_valid_mask=(packed.action_valid if temporal_pad_tail else None),
+            observation_valid_masks=(
+                {name: packed.video_valid for name in observations} if temporal_pad_tail else None
+            ),
             provenance={
+                **({"temporal_pad_tail": True} if temporal_pad_tail else {}),
                 "temporal_packing": temporal_packing,
                 "max_chunk_size": max_chunk_size,
                 "context_sampling_mode": context_sampling_mode or "legacy",
@@ -1082,14 +1092,19 @@ def _build_sample(
         robot_state=np.concatenate([chunk.robot_state for chunk in selected]),
         history_head_frames=history if len(history) else None,
         observation_valid_masks={
-            name: np.ones(
-                sum(len(chunk.observations[name]) for chunk in selected), dtype=np.bool_
-            )
+            name: np.concatenate([
+                chunk.observation_valid_masks[name]
+                if chunk.observation_valid_masks is not None
+                else np.ones(len(chunk.observations[name]), dtype=np.bool_)
+                for chunk in selected
+            ])
             for name in selected[0].observations
         },
-        action_valid_mask=np.ones(
-            sum(len(chunk.actions) for chunk in selected), dtype=np.bool_
-        ),
+        action_valid_mask=np.concatenate([
+            chunk.action_valid_mask if chunk.action_valid_mask is not None
+            else np.ones(len(chunk.actions), dtype=np.bool_)
+            for chunk in selected
+        ]),
         robot_state_valid_mask=np.ones(
             sum(len(chunk.robot_state) for chunk in selected), dtype=np.bool_
         ),

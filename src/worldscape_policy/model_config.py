@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from worldscape_policy.data.video_preprocessing import validate_vlm_preprocessing
@@ -9,6 +9,8 @@ from worldscape_policy.visual_mosaic import (
     DiffusionViewLayout,
     validate_diffusion_view_layout,
 )
+
+from worldscape_policy.memory.visual.history_prefix import HistoryMemoryConfig
 
 MODEL_CONFIG_SCHEMA_VERSION = "1"
 GENERATION_CONFIG_SCHEMA_VERSION = "1"
@@ -160,12 +162,14 @@ class AutoConditionConfig:
     semantic_gate_only: bool
     semantic_grad_clip_norm: float
     context_length: int | None = None
+    feature_mode: str = "perception_planning"
 
     @classmethod
     def from_dict(cls, value: object) -> AutoConditionConfig:
         path = "model.condition_router.auto"
         compatible = _mapping(value, path)
         compatible.setdefault("context_length", None)
+        compatible.setdefault("feature_mode", "perception_planning")
         raw = _strict(
             compatible,
             path,
@@ -176,9 +180,13 @@ class AutoConditionConfig:
                 "semantic_gate_only",
                 "semantic_grad_clip_norm",
                 "context_length",
+                "feature_mode",
             },
         )
+        if raw["feature_mode"] not in {"perception_planning", "joint_t5_vlm"}:
+            raise ValueError("Unknown Auto feature_mode")
         result = cls(
+            feature_mode=raw["feature_mode"],
             vlm=ComponentConfig.from_dict(raw["vlm"], f"{path}.vlm"),
             projector=ProjectorConfig.from_dict(raw["projector"]),
             output_norm=_boolean(raw["output_norm"], f"{path}.output_norm"),
@@ -451,9 +459,12 @@ class NativeModel:
     event_memory: EventMemoryConfig
     visual_memory: VisualMemoryConfig
     wam: WAMConfig
+    history_memory: HistoryMemoryConfig = field(default_factory=HistoryMemoryConfig)
 
     @classmethod
     def from_dict(cls, value: object) -> NativeModel:
+        value = _mapping(value, "model")
+        value.setdefault("history_memory", {})
         raw = _strict(
             value,
             "model",
@@ -464,6 +475,7 @@ class NativeModel:
                 "event_memory",
                 "visual_memory",
                 "wam",
+                "history_memory",
             },
         )
         if raw["mode"] not in {"auto", "interactive"}:
@@ -475,8 +487,38 @@ class NativeModel:
             event_memory=EventMemoryConfig.from_dict(raw["event_memory"]),
             visual_memory=VisualMemoryConfig.from_dict(raw["visual_memory"]),
             wam=WAMConfig.from_dict(raw["wam"]),
+            history_memory=HistoryMemoryConfig.from_dict(raw["history_memory"]),
         )
+        history = result.history_memory.enabled
+        core_prefix = result.wam.core.parameters.get("visual_memory", False)
+        if type(core_prefix) is not bool or core_prefix != history:
+            raise ValueError("history_memory.enabled must match wam.core.parameters.visual_memory")
+        if history:
+            auto_prefix = (result.mode == "auto" and result.wam.plugin == "wan22"
+                           and result.condition_router.auto is not None
+                           and result.condition_router.auto.feature_mode in {"joint_t5_vlm"})
+            if (result.mode != "interactive" and not auto_prefix) or result.visual_memory.persistent_prompt != "none":
+                raise ValueError("visual history requires interactive mode and no goal/demo prompt")
+            expected_layout = "mosaic_T"
+            if result.visual_memory.diffusion_view_layout != expected_layout or result.history_memory.image_layout != expected_layout:
+                raise ValueError(f"visual history requires {expected_layout} views")
+            if result.wam.core.parameters.get("max_chunk_size") != 1:
+                raise ValueError("visual history requires max_chunk_size=1")
+            if result.shape.num_frames != 9 or result.shape.action_horizon != 24:
+                raise ValueError("visual history requires nine target frames and action_horizon=24")
         auto = result.condition_router.auto
+        if auto is not None and auto.feature_mode in {"joint_t5_vlm"}:
+            if (result.mode != "auto" or result.wam.plugin != "wan22"
+                    or auto.vlm.target not in {"worldscape_policy.conditioning.vlm.qwen_tshape.TShapeVLMFeatureEncoder"}
+                    or auto.projector.kind != "linear" or auto.projector.input_dim != 7680
+                    or auto.projector.output_dim != 4096 or auto.output_norm or auto.semantic_gate_only
+                    or result.event_memory.enabled):
+                raise ValueError("joint_t5_vlm requires Qwen features 7680->4096 with no event memory, norm or gate")
+        if auto is not None and auto.feature_mode in {"joint_t5_vlm"}:
+            if auto.context_length != 512:
+                raise ValueError(f"{auto.feature_mode} requires context_length=512")
+            if result.condition_router.interactive.t5.parameters.get("max_length", 512) != 512:
+                raise ValueError(f"{auto.feature_mode} requires T5 max_length=512")
         if result.mode == "auto" and auto is None:
             raise ValueError("Auto model mode requires model.condition_router.auto")
         if auto is not None:

@@ -2,10 +2,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any, Literal
+from typing import Any, Literal, TYPE_CHECKING
 
 import torch
 from torch import Tensor
+
+if TYPE_CHECKING:
+    from worldscape_policy.memory.visual.history import CausalVisualHistory
 
 
 class InteractionMode(str, Enum):
@@ -35,8 +38,18 @@ class ObservationBatch:
     embodiment_id: Tensor
     vlm_history_images: Tensor | None = None
     vlm_history_mask: Tensor | None = None
+    visual_history: CausalVisualHistory | None = None
+    vlm_prefix_features: Tensor | None = None
+    vlm_prefix_mask: Tensor | None = None
 
     def validate(self) -> None:
+        if (self.vlm_prefix_features is None) != (self.vlm_prefix_mask is None):
+            raise ValueError("Cached VLM features and mask must be provided together")
+        if self.vlm_prefix_features is not None:
+            features, mask = self.vlm_prefix_features, self.vlm_prefix_mask
+            if (features.ndim != 3 or features.shape[0] != self.images.shape[0]
+                    or mask.dtype != torch.bool or mask.shape != features.shape[:2]):
+                raise ValueError("Cached VLM features/mask must be [B,L,D]/bool[B,L]")
         if self.images.ndim != 6:
             raise ValueError(
                 "images must have shape [B, T, V, C, H, W], "
@@ -48,6 +61,10 @@ class ObservationBatch:
                 f"got {tuple(self.head_view.shape)}"
             )
         batch_size = self.images.shape[0]
+        if self.visual_history is not None:
+            self.visual_history.validate()
+            if self.visual_history.batch_size != batch_size:
+                raise ValueError("visual history batch must match observations")
         for name, tensor in (
             ("head_view", self.head_view),
             ("proprioception", self.proprioception),
@@ -271,6 +288,8 @@ class Conditioning:
     semantic_mask: Tensor | None = None
     planning_logits: Tensor | None = None
     planning_labels: Tensor | None = None
+    history_prefix_latents: Tensor | None = None
+    cross_attention_mask: Tensor | None = None
 
 
 @dataclass

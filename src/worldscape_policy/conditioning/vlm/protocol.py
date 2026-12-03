@@ -25,6 +25,8 @@ class AutoPlanningFeatures:
     history_perception_features: Tensor | None = None
     history_planning_features: Tensor | None = None
     history_mask: Tensor | None = None
+    direct_condition_mask: Tensor | None = None
+    semantic_supervision: bool = True
 
 
 class PlanningVLM(Protocol):

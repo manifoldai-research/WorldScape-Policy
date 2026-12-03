@@ -197,6 +197,22 @@ class Wan22WAMPlugin(nn.Module):
             or prepared.rebase_observation_window
         )
 
+    def _resolve_history_prefix(
+        self, persistent_prefill: Tensor | None, history_prefix_prefill: Tensor | None,
+    ) -> Tensor | None:
+        enabled = bool(getattr(self.core, "visual_memory", False))
+        if not enabled:
+            if history_prefix_prefill is not None:
+                raise ValueError("History prefix requires a history-enabled native core")
+            return persistent_prefill
+        if persistent_prefill is not None:
+            raise ValueError("visual history and goal/demo prefixes are mutually exclusive")
+        if history_prefix_prefill is None:
+            raise ValueError("history core requires the jointly encoded history prefix")
+        if history_prefix_prefill.ndim != 5 or history_prefix_prefill.shape[2] != 3:
+            raise ValueError("visual history must contain three jointly encoded latent frames")
+        return history_prefix_prefill
+
     def training_forward(
         self,
         *,
@@ -214,7 +230,9 @@ class Wan22WAMPlugin(nn.Module):
         recent_visual_prefill: Tensor | None,
         clean_video_latents: Tensor | None = None,
         clean_video_normalized: bool = False,
+        history_prefix_prefill: Tensor | None = None,
     ) -> WorldActionOutput:
+        persistent_prefill = self._resolve_history_prefix(persistent_prefill, history_prefix_prefill)
         if self._distributed.world_size > 1:
             raise RuntimeError(
                 "Wan22 multi-rank training is not implemented; distributed WAM "
@@ -295,6 +313,7 @@ class Wan22WAMPlugin(nn.Module):
         negative_cross_attention_tokens: Tensor | None,
         visual_memory: VisualMemoryState,
         generator: torch.Generator,
+        history_prefix_prefill: Tensor | None = None,
     ) -> WorldActionOutput:
         self._distributed.coordinate("plugin.sample.enter")
         inference_state = visual_memory.wam_state.fork()
@@ -359,7 +378,9 @@ class Wan22WAMPlugin(nn.Module):
             prompt_signature=prompt_signature,
         )
         device, dtype = self._core_device_dtype()
-        persistent_prefill = visual_memory.persistent_prompt_latents
+        persistent_prefill = self._resolve_history_prefix(
+            visual_memory.persistent_prompt_latents, history_prefix_prefill,
+        )
         persistent_prefill = (
             persistent_prefill.to(device=device, dtype=dtype)
             if persistent_prefill is not None

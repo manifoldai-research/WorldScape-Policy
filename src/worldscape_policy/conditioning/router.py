@@ -63,6 +63,13 @@ class ConditionRouter(nn.Module):
             if planning_supervision:
                 auto_kwargs["planning_supervision"] = True
             output = self.auto(**auto_kwargs)
+            if getattr(self.auto, "feature_mode", None) in {"joint_t5_vlm"}:
+                from .joint_t5_vlm import fuse_t5_vlm
+                baseline = self.interactive(
+                    observation=observation, prompts=prompts,
+                    event_memory=None, training=is_training,
+                )
+                output = fuse_t5_vlm(baseline, output, self.interactive.t5, prompts)
         else:
             if prompts.language_instruction is None:
                 raise ValueError(

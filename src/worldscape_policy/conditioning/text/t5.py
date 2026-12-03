@@ -304,14 +304,26 @@ class T5InstructionEncoder(WanTextEncoder):
         *,
         tokenizer_path: str,
         max_length: int = 512,
+        force_eval: bool = False,
         **kwargs: Any,
     ) -> None:
+        if type(force_eval) is not bool:
+            raise ValueError('force_eval must be bool')
         super().__init__(**kwargs)
+        self.force_eval = force_eval
         self._tokenizer = HuggingfaceTokenizer(
             name=tokenizer_path,
             seq_len=max_length,
             clean="whitespace",
         )
+        if self.force_eval:
+            self.eval()
+
+    def train(self, mode: bool = True):
+        # Parent policy.train() must not reactivate dropout in a fixed encoder.
+        if not isinstance(mode, bool):
+            raise ValueError('training mode is expected to be boolean')
+        return super().train(mode and not self.force_eval)
 
     def encode_text(self, instructions: list[str]) -> torch.Tensor:
         ids, mask = self._tokenizer(

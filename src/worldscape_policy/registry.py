@@ -12,6 +12,7 @@ from worldscape_policy.conditioning import (
 )
 from worldscape_policy.memory.visual import VisualPrefillManager, WanVisualCodec
 from worldscape_policy.memory.visual.normalization import VisualInputRange
+from worldscape_policy.memory.visual.history_prefix import HistoryMemoryConfig, HistoryEncoder
 from worldscape_policy.policy import WorldScapePolicy
 from worldscape_policy.types import InteractionMode
 from worldscape_policy.visual_mosaic import DiffusionViewLayout
@@ -44,6 +45,8 @@ class Wan22PolicyBuildConfig:
     distributed: Wan22DistributedConfig = field(
         default_factory=Wan22DistributedConfig
     )
+    auto_feature_mode: str = "perception_planning"
+    history_memory: HistoryMemoryConfig = field(default_factory=HistoryMemoryConfig)
 
 
 def build_wan22_policy(
@@ -98,6 +101,7 @@ def build_wan22_policy(
         semantic_gate_only=config.semantic_gate_only,
         semantic_grad_clip_norm=config.semantic_grad_clip_norm,
         context_length=config.auto_context_length,
+        feature_mode=config.auto_feature_mode,
     )
     router = ConditionRouter(
         auto_conditioner=auto,
@@ -142,6 +146,7 @@ def build_wan22_policy(
         wam=wam,
         configured_mode=configured_mode,
         vlm_preprocessing=config.vlm_preprocessing,
+        history_prefix_encoder=HistoryEncoder(config.history_memory) if config.history_memory.enabled else None,
     )
 
 

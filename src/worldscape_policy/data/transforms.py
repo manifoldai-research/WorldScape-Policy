@@ -227,6 +227,7 @@ class NativeEventTransform:
                     for name, value in sample.source_indices.items()
                 }
             ),
+            visual_history=sample.visual_history,
             provenance=dict(sample.provenance),
         )
 

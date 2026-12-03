@@ -43,6 +43,7 @@ class ObjectiveInputs:
     semantic_active: bool = True
     planning_logits: Tensor | None = None
     planning_labels: Tensor | None = None
+    video_mask: Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -85,6 +86,8 @@ class VideoFlowLoss(nn.Module):
         prediction: Tensor,
         target: Tensor,
         weight: Tensor | None = None,
+        *,
+        mask: Tensor | None = None,
     ) -> LossResult:
         _validate_same_shape(prediction, target, "video")
         if prediction.ndim < 3:
@@ -94,6 +97,7 @@ class VideoFlowLoss(nn.Module):
         )
         reduce_dims = (1, *range(3, squared_error.ndim))
         per_timestep = squared_error.mean(dim=reduce_dims)
+        unweighted = per_timestep
         if weight is not None:
             try:
                 per_timestep = per_timestep * weight.to(
@@ -103,12 +107,20 @@ class VideoFlowLoss(nn.Module):
                 raise ValueError(
                     "video weight must broadcast to [B, T]"
                 ) from exc
-        loss = per_timestep.mean()
+        if mask is None:
+            loss = per_timestep.mean()
+        else:
+            if mask.dtype is not torch.bool or mask.shape != per_timestep.shape:
+                raise ValueError("video mask must be bool [B,T]")
+            valid = mask.to(device=per_timestep.device)
+            loss = (per_timestep.masked_fill(~valid, 0).sum(-1)
+                    / valid.sum(-1).clamp_min(1)).mean()
+            unweighted = unweighted.masked_fill(~valid, 0).sum(-1) / valid.sum(-1).clamp_min(1)
         return LossResult(
             loss=loss,
             metrics={
                 "loss": loss.detach(),
-                "unweighted_mse": squared_error.mean().detach(),
+                "unweighted_mse": (squared_error.mean() if mask is None else unweighted.mean()).detach(),
             },
         )
 
@@ -122,6 +134,7 @@ class ActionFlowLoss(nn.Module):
         guard_enabled: bool = True,
         guard_threshold: float = 1_000.0,
         sanitize_nonfinite: bool = True,
+        normalize_valid_timesteps: bool = False,
     ) -> None:
         super().__init__()
         if guard_threshold <= 0:
@@ -129,6 +142,7 @@ class ActionFlowLoss(nn.Module):
         self.guard_enabled = guard_enabled
         self.guard_threshold = float(guard_threshold)
         self.sanitize_nonfinite = sanitize_nonfinite
+        self.normalize_valid_timesteps = normalize_valid_timesteps
 
     def forward(
         self,
@@ -177,7 +191,15 @@ class ActionFlowLoss(nn.Module):
                 raise ValueError(
                     "action weight must broadcast to the reduced action loss"
                 ) from exc
-        unguarded = reduced.mean()
+        if self.normalize_valid_timesteps and mask is not None:
+            if mask.dtype is not torch.bool or mask.shape != reduced.shape:
+                raise ValueError("valid-timestep normalization requires bool action mask [B,T]")
+            # Preserve existing action feature-dimension scaling (14/32);
+            # normalize only the temporal support added by tail padding.
+            valid_steps = mask.to(device=reduced.device).sum(-1).clamp_min(1)
+            unguarded = (reduced.sum(-1) / valid_steps).mean()
+        else:
+            unguarded = reduced.mean()
         guard_hit = bool(
             self.guard_enabled
             and (
@@ -402,7 +424,8 @@ class CompositeObjective(nn.Module):
 
     def forward(self, inputs: ObjectiveInputs) -> ObjectiveResult:
         video = self.video_loss(
-            inputs.video_prediction, inputs.video_target, inputs.video_weight
+            inputs.video_prediction, inputs.video_target, inputs.video_weight,
+            **({"mask": inputs.video_mask} if inputs.video_mask is not None else {}),
         )
         action = self.action_loss(
             inputs.action_prediction,
