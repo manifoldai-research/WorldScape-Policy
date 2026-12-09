@@ -145,7 +145,7 @@ Training loads checkpoints in this order:
 
 Every saved `checkpoint-N/` is both resumable and evaluable. Evaluation requires the complete native directory, including `model.safetensors.index.json` and all `model-00001-of-0000N.safetensors` shards (or an unsharded `model.safetensors`), `checkpoint_manifest.json`, `transform_bundle.json`, and `.complete`. New checkpoints use 5 GB Hugging Face shards by default; override this with `CHECKPOINT_MAX_SHARD_SIZE` (for example, `10GB`).
 
-## VLM Fine-Tuning
+## 🔥 VLM Fine-Tuning
 
 To train Qwen3-VL to predict the robot's next subtask, install the [VLM dependencies](docs/vlm-finetuning.md#optional-dependencies) and prepare a [planning JSONL file](docs/vlm-finetuning.md#train-on-your-data).
 
@@ -349,7 +349,7 @@ respective licenses and terms of use.
 ```bibtex
 @article{su2026worldscape_policy_2,
   title={WorldScape Policy 2.0: Empowering Steerable World Action Modeling with Reasoning-Augmented Memory and In-Context Learning},
-  author={Su, Haisheng and Liu, Zongdai and Jin, Xin and Dou, Haoxuan and Hu, Chengming and Li, Baorun and Liu, Zhanwang and Xu, Ruiyan and Fang, Jianjie and Zhang, Xin and Yang, Zhenjie and Yang, Xue and Gao, Chen and Yan, Junchi and Li, Yong and Wu, Wei},
+  author={Su, Haisheng and Liu, Zongdai and Jin, Xin and Dou, Haoxuan and Hu, Chengming and Yue, Zhaokun and Li, Baorun and Liu, Zhanwang and Xu, Ruiyan and Fang, Jianjie and Zhang, Xin and Yang, Zhenjie and Yang, Xue and Gao, Chen and Yan, Junchi and Li, Yong and Wu, Wei},
   journal={arXiv preprint arXiv:2607.18840},
   year={2026}
 }
