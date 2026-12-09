@@ -8,6 +8,7 @@ import torch
 from torch import Tensor
 
 from worldscape_policy.data.schema import TrainingBatch, TransformedEventSample
+from worldscape_policy.data.vlm_window import resize_head_window
 from worldscape_policy.types import InteractionMode
 
 
@@ -26,18 +27,20 @@ class NativeTrainingCollator:
         observations: dict[str, Tensor] = {}
         observation_masks: dict[str, Tensor] = {}
         for name in sorted(observation_keys):
-            observations[name], observation_masks[name] = _pad_temporal(
-                [sample.observations[name] for sample in samples], name
-            )
+            values = [sample.observations[name] for sample in samples]
+            if name == "vlm_window":
+                values = [
+                    torch.as_tensor(resize_head_window(value.cpu().numpy()), device=value.device)
+                    for value in values
+                ]
+            observations[name], observation_masks[name] = _pad_temporal(values, name)
             explicit = [
                 None
                 if sample.observation_valid_masks is None
                 else sample.observation_valid_masks[name]
                 for sample in samples
             ]
-            observation_masks[name] &= _pad_explicit_masks(
-                explicit, [sample.observations[name] for sample in samples]
-            )
+            observation_masks[name] &= _pad_explicit_masks(explicit, values)
         actions, action_mask = _pad_temporal(
             [sample.actions for sample in samples], "actions"
         )

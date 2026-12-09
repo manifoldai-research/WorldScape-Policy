@@ -34,6 +34,7 @@ def main() -> None:
     parser.add_argument("--mode", choices=("auto", "interactive"))
     parser.add_argument("--max-steps", type=int)
     parser.add_argument("--num-history-frames", type=int, default=4)
+    parser.add_argument("--vlm-head-camera-key", help="Override the checkpoint's HDF5 camera for joint VLM windows")
     parser.add_argument("--action-mode", choices=("eef",), default="eef")
     parser.add_argument("--seed", type=int, default=1140)
     args = parser.parse_args()
@@ -67,6 +68,7 @@ def main() -> None:
             embodiment_id=args.embodiment_id,
             max_steps=args.max_steps,
             num_history_frames=args.num_history_frames,
+            vlm_head_camera_key=args.vlm_head_camera_key,
             action_mode=args.action_mode,
         ),
         generator=generator,

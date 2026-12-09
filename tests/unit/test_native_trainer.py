@@ -12,13 +12,13 @@ from torch import nn
 from worldscape_policy.data import ConditionMode, TrainingBatch, VisualPromptMetadata
 from worldscape_policy.cli.train import (
     _apply_freezing,
+    _build_optimizer,
     _checkpoint_config_metadata,
     _checkpoint_path,
     _fast_forward_data,
     _prepare_resume_data_loader_config,
     _persist_freeze_report,
     _reject_compat_targets,
-    _validate_planning_vlm_trainable,
     _validate_resume_data_loader,
 )
 from worldscape_policy.checkpoint.weights_io import load_checkpoint_state_dict
@@ -233,8 +233,8 @@ def test_native_trainer_short_overfit_decreases_loss() -> None:
     assert 0 < trainer.last_model_forward_time <= trainer.last_training_step_time
 
 
-def test_native_training_batch_uses_explicit_wan_adapter() -> None:
-    native = TrainingBatch(
+def _native_batch() -> TrainingBatch:
+    return TrainingBatch(
         episode_ids=("episode",),
         event_ids=("event",),
         observations={"video": torch.zeros(1, 2, 2, 2, 3)},
@@ -249,6 +249,9 @@ def test_native_training_batch_uses_explicit_wan_adapter() -> None:
         modes=(InteractionMode.INTERACTIVE,),
         mode_mask=torch.zeros(1, dtype=torch.bool),
     )
+
+
+def test_native_training_batch_uses_explicit_wan_adapter() -> None:
     trainer = _trainer()
     trainer.batch_adapter = NativeWan22BatchAdapter(
         video_latent_encoder=lambda video: video.movedim(2, 1),
@@ -256,9 +259,57 @@ def test_native_training_batch_uses_explicit_wan_adapter() -> None:
         embodiment_ids={"toy": 0},
     )
 
-    metrics = trainer.train_step(native)
+    metrics = trainer.train_step(_native_batch())
 
     assert metrics["step"] == 1
+
+
+@pytest.mark.parametrize(
+    ("tiled", "peer_video"),
+    [(False, (1, 2)), (False, (1, 6)), (True, (1, 2, 2, 8))],
+)
+def test_zero3_window_checks_wam_geometry_before_vae(monkeypatch, tiled, peer_video) -> None:
+    trainer = _trainer()
+    trainer.policy.visual_memory = SimpleNamespace(codec=SimpleNamespace(tiled=tiled))
+    native = _native_batch()
+    native.observations["vlm_window"] = torch.zeros(1, 3, 2, 2, 3, dtype=torch.uint8)
+    native.observation_masks["vlm_window"] = torch.ones(1, 3, dtype=torch.bool)
+    calls = []
+
+    def gather(geometry):
+        calls.append("geometry")
+        # The other rank can have any VLM history length.
+        assert geometry["video"] == (1, 2)
+        if tiled:
+            assert geometry["video_hw"] == (2, 2)
+            return [geometry, {**geometry, "video_hw": peer_video[-2:]}]
+        return [geometry, {"video": peer_video}]
+
+    def encode(video):
+        calls.append("vae")
+        return video.movedim(2, 1)
+
+    trainer.batch_adapter = NativeWan22BatchAdapter(
+        video_latent_encoder=encode,
+        diffusion_video_preprocessor=lambda views: views[:, :, 0].float(),
+        embodiment_ids={"toy": 0},
+    )
+    monkeypatch.setattr(trainer, "_uses_sharded_window", lambda: True)
+    monkeypatch.setattr(trainer, "_gather_window_metadata", gather)
+    if peer_video != (1, 2):
+        with pytest.raises(ValueError, match="WAM video batch size and frame count"):
+            trainer._prepare_batch(native)
+        assert calls == ["geometry"]
+    else:
+        trainer._prepare_batch(native)
+        assert calls == ["geometry", "vae"]
+
+
+def test_zero3_preencoded_batch_skips_clean_video_geometry_check(monkeypatch) -> None:
+    trainer = _trainer()
+    monkeypatch.setattr(trainer, "_uses_sharded_window", lambda: True)
+    monkeypatch.setattr(trainer, "_gather_window_metadata", lambda _: pytest.fail("unexpected gather"))
+    trainer._prepare_batch(_batch())
 
 
 def test_native_adapter_rejects_padding_and_accepts_mixed_prompts() -> None:
@@ -312,7 +363,6 @@ def test_native_adapter_rejects_padding_and_accepts_mixed_prompts() -> None:
     assert ready.condition_ids.tolist() == [2, 0]
     assert ready.prompts.vlm_planning_text == ["task one", "task two"]
     assert ready.prompts.language_instruction == ["subtask one", "subtask two"]
-    assert ready.prompts.planning_labels_text == ["subtask one", "subtask two"]
     assert ready.prompts.demo_videos.shape == (2, 2, 3, 2, 2)
     goal_layout = adapter._visual_prompt_to_policy_layout(
         torch.zeros(2, 2, 2, 3),
@@ -849,10 +899,8 @@ def test_auxiliary_objectives_fail_closed_on_auto_when_targets_are_missing() -> 
     with pytest.raises(ValueError, match="semantic prediction and target"):
         trainer.train_step(_batch())
 
-    trainer = _trainer()
-    trainer.objective = CompositeObjective(planning_ce_weight=1.0)
-    with pytest.raises(ValueError, match="planning logits and labels"):
-        trainer.train_step(_batch())
+    with pytest.raises(ValueError, match="requires a frozen VLM"):
+        CompositeObjective(planning_ce_weight=1.0)
 
 
 def test_native_resume_fails_closed_on_unknown_keys(tmp_path: Path) -> None:
@@ -893,24 +941,9 @@ def test_native_entrypoint_rejects_compat_action_head_target() -> None:
         _reject_compat_targets(OmegaConf.to_container(config))
 
 
-def test_planning_supervision_requires_trainable_vlm() -> None:
-    vlm = nn.Linear(2, 2)
-    model = SimpleNamespace(
-        condition_router=SimpleNamespace(
-            auto=SimpleNamespace(vlm=SimpleNamespace(vlm=vlm))
-        )
-    )
-    objective = CompositeObjective(planning_ce_weight=1.0)
-    vlm.requires_grad_(False)
-    with pytest.raises(ValueError, match="requires an unfrozen VLM"):
-        _validate_planning_vlm_trainable(model, objective)
-
-    vlm.requires_grad_(True)
-    _validate_planning_vlm_trainable(model, objective)
-
-
+@pytest.mark.parametrize("freeze_vlm", [True, False])
 def test_entrypoint_applies_and_persists_freeze_report(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], freeze_vlm: bool
 ) -> None:
     model = _NativeFreezeTree()
     config = OmegaConf.create(
@@ -921,6 +954,7 @@ def test_entrypoint_applies_and_persists_freeze_report(
                     "_target_": (
                         "worldscape_policy.training.freezing.NativeFreezeConfig"
                     ),
+                    "vlm": freeze_vlm,
                     "t5": False,
                 },
             }
@@ -930,8 +964,102 @@ def test_entrypoint_applies_and_persists_freeze_report(
     report = _apply_freezing(config, model, dual_prompt=False)
     _persist_freeze_report(report.as_dict(), tmp_path)
 
-    assert not model.condition_router.auto.vlm.weight.requires_grad
+    assert model.condition_router.auto.vlm.weight.requires_grad == (not freeze_vlm)
     assert model.wam.core.action_encoder.weight.requires_grad
     assert "condition_router.interactive.t5.weight" in report.unused_trainable_names
     assert capsys.readouterr().out == ""
     assert (tmp_path / "trainability-report.json").is_file()
+
+
+def test_qwen_freezing_rejects_backbone_updates_and_allows_qformer(monkeypatch):
+    from worldscape_policy.conditioning.vlm import qwen3vl
+
+    monkeypatch.setattr(qwen3vl, "Qwen3VLInterface", lambda **kwargs: nn.Linear(8, 8))
+    encoder = qwen3vl.QwenPlanningEncoder(
+        vlm_token_mode="qformer", qformer_input_dim=8, qformer_start_layer=0, qformer_end_layer=1
+    )
+    encoder.qformer.bfloat16()
+    model = _NativeFreezeTree()
+    model.condition_router.auto.vlm = encoder
+    config = OmegaConf.create(
+        {
+            "freeze": {
+                "config": {
+                    "_target_": "worldscape_policy.training.freezing.NativeFreezeConfig",
+                    "vlm": False,
+                    "qformer": False,
+                }
+            }
+        }
+    )
+
+    with pytest.raises(ValueError, match=r"freeze\.config\.vlm=false") as error:
+        _apply_freezing(config, model, dual_prompt=False)
+    assert "configs/vlm/sft.yaml" in str(error.value)
+
+    config.freeze.config.vlm = True
+    _apply_freezing(config, model, dual_prompt=False)
+    optimizer = _build_optimizer(OmegaConf.create({"_target_": "torch.optim.AdamW"}), model)
+    optimized = {p for group in optimizer.param_groups for p in group["params"]}
+    assert optimized.intersection(encoder.parameters()) == set(encoder.qformer.parameters())
+    assert not any(p.requires_grad for p in encoder.vlm.parameters())
+
+    with torch.autocast("cpu", enabled=False):
+        hidden = encoder.vlm(torch.ones(1, 3, 8))
+        assert hidden.dtype == torch.float32
+        tokens = encoder._pool_vlm_hidden_states((hidden,))
+        assert tokens.dtype == torch.bfloat16
+        tokens.float().square().mean().backward()
+    gradient = encoder.qformer.proj.weight.grad
+    assert gradient is not None and gradient.abs().sum() > 0
+    assert all(p.grad is None for p in encoder.vlm.parameters())
+
+
+def test_sharded_route_padding_excludes_synthetic_rows_from_all_losses(monkeypatch):
+    class Policy(_TinyPolicy):
+        configured_mode = InteractionMode.AUTO
+
+        def training_forward(self, **kwargs):
+            out = super().training_forward(**kwargs)
+            out.metrics["semantic_prediction"] = out.action_velocity
+            return out
+
+    policy = Policy()
+    trainer = NativeTrainer(
+        policy=policy, optimizer=torch.optim.SGD(policy.parameters(), lr=0.1),
+        objective=CompositeObjective(), noise_kernel=_TinyNoiseKernel(),
+    )
+    ready = replace(_batch(), mode=InteractionMode.AUTO)
+    ready = replace(
+        ready,
+        condition_modes=(ConditionMode.T2VA, ConditionMode.GOAL_IMAGE_TO_VA),
+        condition_ids=torch.tensor([0, 1]),
+        prompts=replace(
+            ready.prompts,
+            goal_images=torch.zeros(2, 1, 3, 2, 2),
+        ),
+    )
+    noise = trainer.noise_kernel.prepare_training_inputs(
+        clean_video_latents=ready.clean_video_latents, clean_action=ready.clean_action,
+        generator=trainer.generator,
+    )
+
+    def forward():
+        out = trainer._training_forward(ready, noise)
+        loss = (
+            out.video_velocity.sum() + out.action_velocity.sum()
+            + out.metrics["semantic_prediction"].sum()
+        )
+        return out, torch.autograd.grad(loss, tuple(policy.parameters()))
+
+    reference, reference_grads = forward()
+    monkeypatch.setattr(
+        trainer, "_sharded_window_route_sizes",
+        lambda sizes: {key: n + key[1].id + 1 for key, n in sizes.items()},
+    )
+    padded, grads = forward()
+    for name in ("video_velocity", "action_velocity"):
+        torch.testing.assert_close(getattr(padded, name), getattr(reference, name))
+    torch.testing.assert_close(padded.metrics["semantic_prediction"], reference.metrics["semantic_prediction"])
+    for actual, expected in zip(grads, reference_grads, strict=True):
+        torch.testing.assert_close(actual, expected)

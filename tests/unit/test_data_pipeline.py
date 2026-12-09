@@ -284,17 +284,74 @@ def test_native_transform_requires_explicit_or_fixed_mode():
     assert transformed.mode is InteractionMode.AUTO
 
 
+@pytest.mark.parametrize("channels_last", [True, False])
+def test_joint_windows_batch_mixed_resolutions_with_template_pixels(channels_last):
+    from PIL import Image
+    from worldscape_policy.data.augmentation import NativeVideoAugmentation
+
+    rng = np.random.default_rng(17)
+    windows = [
+        rng.integers(256, size=(3, 471, 219, 3), dtype=np.uint8),
+        rng.integers(256, size=(1, 15, 28, 3), dtype=np.uint8),
+    ]
+    transform = NativeEventTransform(
+        fixed_mode="auto",
+        video_augmentation=NativeVideoAugmentation(training=False, width=8, height=6),
+    )
+    sample = _sample()
+    video = rng.integers(256, size=sample.observations["video"].shape, dtype=np.uint8)
+    sample = replace(sample, observations={"video": video})
+    wam_video = transform(sample).observations["video"]
+    valid = [[True, False, True], [True]]
+    samples = [
+        transform(
+            replace(
+                sample,
+                observations={
+                    "video": video,
+                    "vlm_window": frames if channels_last else np.moveaxis(frames, -1, 1),
+                },
+                observation_valid_masks={
+                    "video": np.ones(len(video), bool),
+                    "vlm_window": np.array(mask),
+                },
+            )
+        )
+        for frames, mask in zip(windows, valid, strict=True)
+    ]
+    batch = NativeTrainingCollator()(samples)
+    pixels = batch.observations["vlm_window"]
+    if not channels_last:
+        pixels = pixels.movedim(2, -1)
+    assert pixels.shape == (2, 3, 448, 448, 3)
+    assert batch.observation_masks["vlm_window"].tolist() == [
+        [True, False, True], [True, False, False],
+    ]
+    for row, frames in enumerate(windows):
+        for slot, frame in enumerate(frames):
+            reference = Image.fromarray(frame).resize((448, 448), Image.Resampling.BILINEAR)
+            np.testing.assert_array_equal(pixels[row, slot].numpy(), np.asarray(reference))
+    assert pixels[1, 1:].count_nonzero() == 0
+    assert torch.equal(batch.observations["video"], torch.stack([wam_video, wam_video]))
+
+
 def test_registered_loader_buckets_variable_temporal_lengths():
     name = "test_variable_length_bucket"
 
     class VariableLengthSamples(IterableDataset):
         def __iter__(self):
-            yield from (
-                _sample(event_id="two-a", length=2),
-                _sample(event_id="three-a", length=3),
-                _sample(event_id="two-b", length=2),
-                _sample(event_id="three-b", length=3),
-            )
+            for event_id, length, window in (
+                ("two-a", 2, 1), ("three-a", 3, 1),
+                ("two-b", 2, 2), ("three-b", 3, 2),
+            ):
+                sample = _sample(event_id=event_id, length=length)
+                yield replace(
+                    sample,
+                    observations={
+                        **sample.observations,
+                        "vlm_window": np.zeros((window, 4, 4, 3), dtype=np.uint8),
+                    },
+                )
 
     if name not in DATASETS.names():
         DATASETS.register(name, VariableLengthSamples)
@@ -316,6 +373,10 @@ def test_registered_loader_buckets_variable_temporal_lengths():
     assert all(bool(batch.action_mask.all()) for batch in batches)
     assert all(
         bool(batch.observation_masks["video"].all()) for batch in batches
+    )
+    assert all(
+        batch.observation_masks["vlm_window"].tolist() == [[True, False], [True, True]]
+        for batch in batches
     )
     assert len(list(loader)) == 2
 
@@ -475,6 +536,59 @@ def test_native_hdf5_dataset_reads_repository_episode_format(tmp_path):
     assert sample.history_head_frames.shape == (3, 3, 4, 3)
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+def test_hdf5_joint_window_reads_raw_front_camera_from_episode_and_shard(tmp_path, explicit):
+    h5py = pytest.importorskip("h5py")
+    pytest.importorskip("cv2")
+    frames = np.full((4, 6, 8, 3), 121, dtype=np.uint8)
+    with h5py.File(tmp_path / "episode.hdf5", "w") as handle:
+        handle.create_dataset("observation/camera/front", data=frames)
+        if explicit:
+            handle.create_dataset("observation/camera/head", data=np.zeros_like(frames))
+        handle.create_dataset("observation/state", data=np.ones((4, 2), dtype=np.float32))
+        handle.create_dataset("action", data=np.ones((4, 3), dtype=np.float32))
+        handle.create_dataset("language", data=np.bytes_("stack blocks"))
+
+    dataset = NativeHDF5Dataset(
+        tmp_path, visual_prompt="none", vlm_window_history=0, history_num_frames=0,
+        vlm_head_camera_key="observation.camera.front" if explicit else None,
+        cache_video_resize_width=4, cache_video_resize_height=3,
+    )
+    direct = dataset[0]
+    sharded = dataset.get_from_shard(0, dataset.load_shard(0, 1))
+    assert sharded.observations["video"].shape[-3:] == (3, 4, 3)
+    for sample in (direct, sharded):
+        np.testing.assert_array_equal(sample.observations["vlm_window"], frames[:1])
+
+
+def test_joint_window_lists_camera_choices_on_selection_error():
+    from worldscape_policy.data.vlm_window import head_key
+
+    keys = {"observation.images.front", "observation.images.wrist", "action"}
+    for configured in (None, "observation.images.missing"):
+        with pytest.raises(ValueError, match="vlm_head_camera_key.*front.*wrist"):
+            head_key(keys, configured)
+
+
+@pytest.mark.parametrize("prompt", ["text", "goal", "demo"])
+def test_hdf5_window_starts_at_first_execution_frame_for_each_prompt(tmp_path, prompt):
+    h5py = pytest.importorskip("h5py")
+    length = 83
+    frames = np.broadcast_to(np.arange(length, dtype=np.uint8)[:, None, None, None], (length, 3, 4, 3))
+    with h5py.File(tmp_path / "episode.hdf5", "w") as handle:
+        handle.create_dataset("observation/camera/head", data=frames)
+        handle.create_dataset("observation/state", data=np.ones((length, 2), dtype=np.float32))
+        handle.create_dataset("action", data=np.ones((length, 3), dtype=np.float32))
+        handle.create_dataset("language", data=np.bytes_("stack blocks"))
+        handle.create_dataset("meta/is_exec", data=np.arange(length) >= 50)
+    dataset = DATASETS.create(
+        f"worldscape_hdf5_{prompt}", data_root=tmp_path,
+        vlm_window_history=8, history_num_frames=0, index_cache=False,
+    )
+    for sample in (dataset[0], dataset.get_from_shard(0, dataset.load_shard(0, 1))):
+        np.testing.assert_array_equal(sample.observations["vlm_window"], frames[50:51])
+
+
 def test_dataset_adapter_rejects_cross_embodiment_prompt(tmp_path):
     h5py = pytest.importorskip("h5py")
     path = tmp_path / "episode.hdf5"
@@ -593,20 +707,21 @@ def test_native_lerobot_dataset_reads_v2_parquet_episode(tmp_path, monkeypatch):
           }
         }"""
     )
-    (meta / "episodes.jsonl").write_text('{"episode_index": 0, "length": 4}\n')
+    length = 53
+    (meta / "episodes.jsonl").write_text(f'{{"episode_index": 0, "length": {length}}}\n')
     (meta / "tasks.jsonl").write_text('{"task_index": 0, "task": "stack blocks"}\n')
     parquet = data / "episode_000000.parquet"
     parquet.touch()
-    images = [np.full((3, 4, 3), index, dtype=np.uint8) for index in range(4)]
+    images = [np.full((3, 4, 3), index, dtype=np.uint8) for index in range(length)]
     episode_frame = pandas.DataFrame(
         {
             "observation.images.head": images,
             "observation.state": [
-                np.full(4, index, dtype=np.float32) for index in range(4)
+                np.full(4, index, dtype=np.float32) for index in range(length)
             ],
-            "action": [np.full(3, index, dtype=np.float32) for index in range(4)],
-            "is_exec": [False, True, True, True],
-            "task_index": [0, 0, 0, 0],
+            "action": [np.full(3, index, dtype=np.float32) for index in range(length)],
+            "meta.is_exec": np.arange(length) >= 50,
+            "task_index": np.zeros(length, dtype=int),
         }
     )
     monkeypatch.setattr(pandas, "read_parquet", lambda _: episode_frame)
@@ -618,8 +733,51 @@ def test_native_lerobot_dataset_reads_v2_parquet_episode(tmp_path, monkeypatch):
     sample.validate()
     assert sample.high_level_instruction == "stack blocks"
     assert sample.observations["video"].shape == (3, 1, 3, 4, 3)
-    np.testing.assert_array_equal(sample.goal_image, images[0])
+    np.testing.assert_array_equal(sample.goal_image, images[49])
     assert sample.demo_video is None
+
+    joint = NativeLeRobotDataset(
+        tmp_path, visual_prompt="goal", history_num_frames=0, vlm_window_history=8,
+    )
+    np.testing.assert_array_equal(joint[0].observations["vlm_window"], images[50:51])
+
+
+def test_lerobot_joint_window_preserves_selected_video_before_cache_resize(tmp_path, monkeypatch):
+    import json
+
+    pandas = pytest.importorskip("pandas")
+    pytest.importorskip("cv2")
+    meta = tmp_path / "meta"
+    meta.mkdir()
+    (tmp_path / "episode.parquet").touch()
+    keys = ("observation.images.head", "observation.images.front")
+    (meta / "info.json").write_text(json.dumps({
+        "data_path": "episode.parquet",
+        "video_path": "{video_key}.mp4",
+        "features": {key: {"dtype": "video"} for key in keys},
+    }))
+    (meta / "episodes.jsonl").write_text('{"episode_index": 0, "length": 4}\n')
+    for key in keys:
+        (tmp_path / f"{key}.mp4").touch()
+    table = pandas.DataFrame({
+        "observation.state": [np.ones(2)] * 4,
+        "action": [np.ones(3)] * 4,
+        "language": ["stack blocks"] * 4,
+    })
+    monkeypatch.setattr(pandas, "read_parquet", lambda *args, **kwargs: table)
+    frames = np.full((4, 6, 8, 3), 121, dtype=np.uint8)
+    monkeypatch.setattr(
+        "worldscape_policy.data.adapters.lerobot._read_video",
+        lambda path: frames if path.stem == keys[1] else np.zeros_like(frames),
+    )
+    dataset = NativeLeRobotDataset(
+        tmp_path, visual_prompt="none", history_num_frames=0, vlm_window_history=0,
+        vlm_head_camera_key=keys[1], episode_cache_size=1,
+        cache_video_resize_width=4, cache_video_resize_height=3,
+    )
+    sample = dataset[0]
+    assert sample.observations["video"].shape[-3:] == (3, 4, 3)
+    np.testing.assert_array_equal(sample.observations["vlm_window"], frames[:1])
 
 
 def test_registered_loader_imports_plugin_before_dataset_creation(monkeypatch):

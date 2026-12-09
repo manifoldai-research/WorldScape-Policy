@@ -388,7 +388,7 @@ class _LengthBucketedBatchDataset(IterableDataset):
 def _temporal_shape_key(sample: TransformedEventSample) -> tuple[object, ...]:
     return (
         tuple(
-            (name, int(value.shape[0]))
+            (name, None if name == "vlm_window" else int(value.shape[0]))
             for name, value in sorted(sample.observations.items())
         ),
         int(sample.actions.shape[0]),

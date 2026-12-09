@@ -9,10 +9,12 @@ import torch
 
 from evals.agilex.robot import (
     AgileXReadRequest,
+    AgileXRobotObservation,
     HDF5ReplayRobot,
 )
 from evals.common.hdf5_replay import _to_observation_batch
 from evals.common.suite import EvaluationTask
+from evals.common.vlm_window import JointWindowInputs
 from worldscape_policy.types import (
     InteractionMode,
     PromptBatch,
@@ -30,16 +32,23 @@ class HDF5EvaluationEnvironment:
         use_history: bool = True,
         num_history_frames: int = 4,
         action_mode: str = "eef",
+        vlm_window_history: int | None = None,
+        vlm_head_camera_key: str | None = None,
     ) -> None:
         self.path = Path(path)
         self.use_history = use_history
         self.num_history_frames = num_history_frames
         self.action_mode = action_mode
+        self.vlm_window_history = vlm_window_history
+        self.vlm_head_camera_key = vlm_head_camera_key
         self._robot: Any = None
 
     def reset(self, task: EvaluationTask, *, seed: int | None = None) -> Any:
         del task, seed
-        self._robot = HDF5ReplayRobot(self.path)
+        self._robot = HDF5ReplayRobot(
+            self.path, vlm_window_history=self.vlm_window_history,
+            vlm_head_camera_key=self.vlm_head_camera_key,
+        )
         return self._read()
 
     def step(self, action: Any) -> Any:
@@ -59,16 +68,20 @@ class HDF5EvaluationEnvironment:
     def _read(self) -> Any:
         if self._robot is None:
             raise RuntimeError("Call reset before reading HDF5 replay")
-        return self._robot.observe(AgileXReadRequest(
+        value = self._robot.observe(AgileXReadRequest(
             use_history=self.use_history,
             num_history_frames=self.num_history_frames,
             action_mode=self.action_mode,
-        )).as_tuple()
+        ))
+        return value.as_tuple() if value.vlm_window is None else value
 
 
 class HDF5EvaluationAdapter:
-    def __init__(self, *, embodiment_id: int) -> None:
+    def __init__(
+        self, *, embodiment_id: int, joint_window: JointWindowInputs | None = None,
+    ) -> None:
         self.embodiment_id = embodiment_id
+        self.joint_window = joint_window
 
     def observation(
         self,
@@ -76,12 +89,18 @@ class HDF5EvaluationAdapter:
         *,
         device: torch.device | str = "cpu",
     ):
+        window = None
+        if isinstance(value, AgileXRobotObservation):
+            window = value.vlm_window
+            value = value.as_tuple()
         high, left, right, state, _ = value
         return _to_observation_batch(
             high=high,
             left=left,
             right=right,
             state=state,
+            vlm_window=window,
+            joint_window=self.joint_window,
             embodiment_id=self.embodiment_id,
             device=device,
         )
@@ -103,12 +122,17 @@ class HDF5EvaluationAdapter:
         )
 
     def action(self, output: WorldActionOutput) -> np.ndarray:
-        return output.require_action().detach().cpu().numpy()
+        action = output.require_action().detach().cpu()
+        if action.dtype == torch.bfloat16:
+            action = action.float()
+        return action.numpy()
 
 
 def backend_components(
     backend: str,
     config: Mapping[str, Any],
+    *,
+    joint_window: JointWindowInputs | None = None,
 ) -> tuple[Any, Any]:
     """Build an evaluation environment and adapter with lazy dependencies."""
 
@@ -130,9 +154,10 @@ def backend_components(
                 backend_config.get("num_history_frames", 4)
             ),
             action_mode=str(backend_config.get("action_mode", "eef")),
+            **(joint_window.hdf5_options(backend_config.get("vlm_head_camera_key")) if joint_window else {}),
         )
         adapter = HDF5EvaluationAdapter(
-            embodiment_id=int(adapter_config.get("embodiment_id", 0))
+            embodiment_id=int(adapter_config.get("embodiment_id", 0)), joint_window=joint_window
         )
         return environment, adapter
 
@@ -162,7 +187,7 @@ def backend_components(
             ),
             capture_frames=capture_frames,
         )
-        adapter = LiberoAdapter(**dict(adapter_config))
+        adapter = LiberoAdapter(**dict(adapter_config), joint_window=joint_window)
     elif backend == "agilex":
         raise RuntimeError(
             "The common CLI does not start AgileX hardware. Use the existing "

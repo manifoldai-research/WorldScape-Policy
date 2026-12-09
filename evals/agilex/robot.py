@@ -14,6 +14,17 @@ class AgileXReadRequest:
     use_history: bool = False
     num_history_frames: int = 4
     action_mode: str = "eef"
+    vlm_window_history: int | None = None
+
+    def transport_kwargs(self) -> dict[str, Any]:
+        kwargs = {
+            "use_history": self.use_history,
+            "num_history_frames": self.num_history_frames,
+            "action_mode": self.action_mode,
+        }
+        if self.vlm_window_history is not None:
+            kwargs["vlm_window_history"] = self.vlm_window_history
+        return kwargs
 
 
 @dataclass(frozen=True)
@@ -23,6 +34,7 @@ class AgileXRobotObservation:
     right: np.ndarray
     state: dict[str, np.ndarray]
     timestamp: Any
+    vlm_window: np.ndarray | None = None
 
     def as_tuple(
         self,
@@ -87,9 +99,7 @@ class LegacyAgileXRobotAdapter:
 
     def observe(self, request: AgileXReadRequest) -> AgileXRobotObservation:
         value = self._robot.read_observation(
-            use_history=request.use_history,
-            num_history_frames=request.num_history_frames,
-            action_mode=request.action_mode,
+            **request.transport_kwargs(),
         )
         return _observation(value)
 
@@ -100,9 +110,7 @@ class LegacyAgileXRobotAdapter:
         if not callable(read):
             return self.observe(request)
         value = read(
-            use_history=request.use_history,
-            num_history_frames=request.num_history_frames,
-            action_mode=request.action_mode,
+            **request.transport_kwargs(),
         )
         return None if value is None else _observation(value)
 
@@ -184,17 +192,17 @@ class HDF5ReplayRobot:
         path: str | Path,
         *,
         video_columns: str | None = None,
+        vlm_window_history: int | None = None,
+        vlm_head_camera_key: str | None = None,
     ) -> None:
         from evals.agilex.replay import NativeHDF5Robot
 
         self.path = Path(path)
-        kwargs = (
-            {"video_columns": video_columns}
-            if video_columns is not None
-            else {}
-        )
         self._transport = LegacyAgileXRobotAdapter(
-            NativeHDF5Robot(path, **kwargs)
+            NativeHDF5Robot(
+                path, video_columns=video_columns, vlm_window_history=vlm_window_history,
+                vlm_head_camera_key=vlm_head_camera_key,
+            )
         )
 
     def reset_episode(self) -> None:

@@ -74,6 +74,13 @@ train = [
     "wandb>=0.26,<0.27",
     "deepspeed==0.18.9",
 ]
+vlm = [
+    "ms-swift==4.6.2",
+    "datasets==4.8.4",
+    "peft==0.18.1",
+    "trl==0.23.1",
+    "qwen-vl-utils>=0.0.14,<0.1",
+]
 agilex = [
     "opencv-python-headless==4.8.0.76",
     "imageio==2.34.2",
@@ -126,6 +133,9 @@ py-modules = []
 "share/worldscape-policy/configs/memory" = ["configs/memory/*.yaml"]
 "share/worldscape-policy/configs/wam" = ["configs/wam/*.yaml"]
 "share/worldscape-policy/configs/posttrain" = ["configs/posttrain/*.yaml"]
+"share/worldscape-policy/examples/vlm" = ["examples/vlm/*.py"]
+"share/worldscape-policy/docs" = ["docs/vlm-finetuning.md"]
+"share/worldscape-policy/configs/vlm" = ["configs/vlm/sft.yaml"]
 "share/worldscape-policy/configs/pretrain" = ["configs/pretrain/*.yaml"]
 "share/worldscape-policy/configs/eval" = ["configs/eval/*.yaml"]
 "share/worldscape-policy/recipes/common" = ["recipes/common/*.sh"]

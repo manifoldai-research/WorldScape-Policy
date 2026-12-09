@@ -17,7 +17,7 @@ from PIL import Image
 from torch import nn
 from torch.nn import functional as F
 
-from worldscape_policy.conditioning.vlm.protocol import AutoPlanningFeatures
+from worldscape_policy.conditioning.vlm.protocol import DEFAULT_MAX_HISTORY_FRAMES, AutoPlanningFeatures
 from worldscape_policy.memory.visual.normalization import VisualInputRange
 
 IGNORE_INDEX = -100
@@ -128,6 +128,8 @@ class Qwen3VLInterface(nn.Module):
 
 
 class QwenPlanningEncoder(nn.Module):
+    vlm_input_mode = "per_frame"
+
     def __init__(
         self,
         model_id: str = "Qwen/Qwen3-VL-4B-Instruct",
@@ -155,6 +157,10 @@ class QwenPlanningEncoder(nn.Module):
         qformer_num_heads: int = 8,
         qformer_input_dim: int | None = None,
         qformer_output_dim: int | None = None,
+        lora_config: dict[str, Any] | None = None,
+        vlm_input_mode: str = "per_frame",
+        vlm_max_history_frames: int = DEFAULT_MAX_HISTORY_FRAMES,
+        vlm_head_camera_key: str | None = None,
     ) -> None:
         super().__init__()
         mode = (vlm_token_mode or "last").lower()
@@ -181,7 +187,29 @@ class QwenPlanningEncoder(nn.Module):
             ),
             attn_implementation=attn_implementation,
             dtype=torch_dtype,
-        )
+        ).requires_grad_(False).eval()
+        if vlm_input_mode not in {"per_frame", "joint_window"}:
+            raise ValueError(f"Unknown vlm_input_mode {vlm_input_mode!r}")
+        self.vlm_input_mode = vlm_input_mode
+        self.vlm_max_history_frames = vlm_max_history_frames
+        self.vlm_head_camera_key = vlm_head_camera_key
+        self.window_template = None
+        if vlm_input_mode == "joint_window":
+            if (
+                type(vlm_max_history_frames) is not int
+                or not 0 <= vlm_max_history_frames <= 20
+                or mode != "last"
+                or not enable_planning_branch
+                or planning_num_tokens != 4
+            ):
+                raise ValueError("joint_window head AR4 requires last-layer planning, four tokens and 0..20 history frames")
+        self.lora_config = None
+        if lora_config is not None:
+            from omegaconf import OmegaConf
+
+            if OmegaConf.is_config(lora_config):
+                lora_config = OmegaConf.to_container(lora_config, resolve=True)
+            self.attach_lora(config=lora_config)
         self.qformer_start_layer = qformer_start_layer
         self.qformer_end_layer = qformer_end_layer
         self.qformer_num_layers = qformer_end_layer - qformer_start_layer
@@ -199,6 +227,21 @@ class QwenPlanningEncoder(nn.Module):
                 num_layers=self.qformer_num_layers,
                 num_heads=qformer_num_heads,
             )
+
+    def attach_lora(self, *, path: str | None = None, config: dict | None = None) -> None:
+        from worldscape_policy.conditioning.vlm.lora import attach_lora
+
+        if self.lora_config is not None:
+            raise ValueError("The WAM checkpoint already contains a VLM LoRA adapter")
+        self.vlm.model, self.lora_config = attach_lora(
+            self.vlm.model, path=path, config=config
+        )
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        self.vlm.eval()
+        return self
+
     def unused_parameter_module_paths(self) -> tuple[str, ...]:
         return ()
 
@@ -392,9 +435,8 @@ class QwenPlanningEncoder(nn.Module):
             apply_cot_prompt=True,
         )
         if self.enable_planning_branch:
-            tokens, planning, _, _ = self._generate_planning_features(
+            tokens, planning, _ = self._generate_planning_features(
                 vlm_inputs=inputs,
-                planning_labels_text=None,
                 device=device,
             )
         else:
@@ -471,92 +513,15 @@ class QwenPlanningEncoder(nn.Module):
                 )
         return labels
 
-    def _teacher_force_planning_features(
-        self,
-        *,
-        vlm_inputs: dict[str, Any],
-        planning_labels_text: Any,
-        device: torch.device,
-        num_tokens: int,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Run one differentiable multimodal forward over ground-truth planning tokens."""
-
-        if not any(parameter.requires_grad for parameter in self.vlm.parameters()):
-            raise ValueError(
-                "planning supervision requires an unfrozen VLM; set freeze.vlm=false"
-            )
-        input_ids = vlm_inputs.get("input_ids")
-        if input_ids is None:
-            raise ValueError("planning supervision requires VLM input_ids")
-        labels = self._build_planning_labels(
-            planning_labels_text,
-            device=input_ids.device,
-            num_tokens=num_tokens,
-            batch_size=input_ids.shape[0],
-        )
-        if not bool((labels != IGNORE_INDEX).any()):
-            raise ValueError(
-                "planning supervision requires at least one ground-truth subtask token"
-            )
-
-        tokenizer = self.vlm.processor.tokenizer
-        pad_token_id = getattr(tokenizer, "pad_token_id", None)
-        if pad_token_id is None:
-            pad_token_id = getattr(tokenizer, "eos_token_id", 0)
-        teacher_tokens = labels.masked_fill(labels == IGNORE_INDEX, int(pad_token_id))
-        teacher_inputs = dict(vlm_inputs)
-        teacher_inputs.pop("labels", None)
-        teacher_inputs["input_ids"] = torch.cat((input_ids, teacher_tokens), dim=1)
-        attention_mask = vlm_inputs.get("attention_mask")
-        if attention_mask is None:
-            attention_mask = torch.ones_like(input_ids)
-        teacher_mask = (labels != IGNORE_INDEX).to(dtype=attention_mask.dtype)
-        teacher_inputs["attention_mask"] = torch.cat(
-            (attention_mask, teacher_mask), dim=1
-        )
-        # Let Qwen recompute sequence-position metadata for the extended tokens.
-        teacher_inputs.pop("position_ids", None)
-        teacher_inputs.pop("cache_position", None)
-
-        output = self.vlm(
-            **teacher_inputs,
-            output_hidden_states=True,
-            output_attentions=False,
-            return_dict=True,
-            use_cache=False,
-        )
-        hidden_states = output.hidden_states
-        prompt_length = input_ids.shape[1]
-        pooled = self._pool_vlm_hidden_states(hidden_states)
-        perception = (
-            pooled[:, :prompt_length]
-            if self.vlm_token_mode == "last"
-            else pooled
-        ).to(device=device)
-        planning = hidden_states[-1][
-            :, prompt_length : prompt_length + num_tokens
-        ].to(device=device, dtype=perception.dtype)
-        logits = output.logits[
-            :, prompt_length - 1 : prompt_length + num_tokens - 1
-        ].to(device=device)
-        return perception, planning, logits, labels.to(device=device)
-
     def _generate_planning_features(
         self,
         vlm_inputs: dict[str, Any],
-        planning_labels_text: Any,
         device: torch.device,
-        planning_supervision: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
+        *,
+        output_scores: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, ...] | None]:
         """Use one multimodal prefill and collect exact generated-token states."""
         num_tokens = max(1, int(self.planning_num_tokens))
-        if planning_supervision:
-            return self._teacher_force_planning_features(
-                vlm_inputs=vlm_inputs,
-                planning_labels_text=planning_labels_text,
-                device=device,
-                num_tokens=num_tokens,
-            )
         with torch.no_grad():
             output = self.vlm.generate(
                 **vlm_inputs,
@@ -565,7 +530,7 @@ class QwenPlanningEncoder(nn.Module):
                 do_sample=False,
                 use_cache=True,
                 return_dict_in_generate=True,
-                output_scores=True,
+                output_scores=output_scores,
                 output_hidden_states=True,
             )
         hidden_states = getattr(output, "hidden_states", None)
@@ -584,22 +549,7 @@ class QwenPlanningEncoder(nn.Module):
             ],
             dim=1,
         ).to(device=device, dtype=perception.dtype)
-        logits = None
-        if getattr(output, "scores", None):
-            logits = torch.stack(list(output.scores)[:num_tokens], dim=1).to(
-                device=device, dtype=perception.dtype
-            )
-            if logits.shape[1] < num_tokens:
-                logits = F.pad(logits, (0, 0, 0, num_tokens - logits.shape[1]))
-            else:
-                logits = logits[:, :num_tokens]
-        labels = self._build_planning_labels(
-            planning_labels_text,
-            device=device,
-            num_tokens=num_tokens,
-            batch_size=planning.shape[0],
-        )
-        return perception, planning, logits, labels
+        return perception, planning, getattr(output, "scores", None)
 
     def encode_planning(
         self,
@@ -613,7 +563,18 @@ class QwenPlanningEncoder(nn.Module):
         planning_supervision: bool = False,
         history_images: torch.Tensor | None = None,
         history_mask: torch.Tensor | None = None,
+        vlm_window: torch.Tensor | None = None,
+        vlm_window_mask: torch.Tensor | None = None,
     ) -> AutoPlanningFeatures:
+        if planning_supervision:
+            raise ValueError("WAM training requires a frozen VLM; use standalone VLM SFT for supervision")
+        if self.vlm_input_mode == "joint_window":
+            from worldscape_policy.conditioning.vlm.joint_window import encode_batch
+
+            return encode_batch(
+                self, vlm_window, vlm_window_mask, planning_text,
+                negative_text=None if training else negative_text,
+            )
         if images.ndim != 5:
             raise ValueError("Qwen images must have shape [B, T, C, H, W]")
         if images.shape[0] != len(planning_text):
@@ -631,17 +592,15 @@ class QwenPlanningEncoder(nn.Module):
             images=pil_images, instructions=planning_text, apply_cot_prompt=False
         )
         if self.enable_planning_branch:
-            perception, planning, logits, labels = self._generate_planning_features(
+            perception, planning, _ = self._generate_planning_features(
                 vlm_inputs=planning_inputs,
-                planning_labels_text=planning_labels_text if training else None,
                 device=images.device,
-                planning_supervision=training and planning_supervision,
             )
         else:
             perception = self._encode_vlm_tokens(planning_inputs).to(
                 device=images.device
             )
-            planning = logits = labels = None
+            planning = None
         task = self._extract_text_embedding(
             task_inputs, device=images.device, dtype=perception.dtype
         )
@@ -671,8 +630,6 @@ class QwenPlanningEncoder(nn.Module):
             negative_perception_features=negative,
             negative_planning_features=planning if negative is not None else None,
             task_embedding=task,
-            planning_logits=logits,
-            planning_labels=labels,
             history_perception_features=history,
             history_planning_features=history_planning,
             history_mask=encoded_history_mask,
@@ -721,12 +678,12 @@ class QwenPlanningEncoder(nn.Module):
         else:
             planning_inputs = inputs
             task_inputs = inputs
-        planning = logits = labels = None
+        planning = scores = None
         if self.enable_planning_branch:
-            tokens, planning, logits, labels = self._generate_planning_features(
+            tokens, planning, scores = self._generate_planning_features(
                 vlm_inputs=planning_inputs,
-                planning_labels_text=planning_labels,
                 device=device,
+                output_scores=True,
             )
         else:
             tokens = self._encode_vlm_tokens(planning_inputs)
@@ -744,10 +701,16 @@ class QwenPlanningEncoder(nn.Module):
         if planning is not None:
             output[self.planning_tokens_key] = planning
             output[self.planning_tokens_negative_key] = planning
-        if logits is not None:
-            output[self.planning_logits_key] = logits
-        if labels is not None:
-            output[self.planning_labels_key] = labels
+            # The dictionary backbone API also exposes per-token scores and labels.
+            num_tokens = planning.shape[1]
+            if scores:
+                logits = torch.stack(scores[:num_tokens], dim=1).to(tokens)
+                if logits.shape[1] < num_tokens:
+                    logits = F.pad(logits, (0, 0, 0, num_tokens - logits.shape[1]))
+                output[self.planning_logits_key] = logits
+            output[self.planning_labels_key] = self._build_planning_labels(
+                planning_labels, device, num_tokens, planning.shape[0]
+            )
         if negative_text is not None:
             negative_inputs = self.vlm.build_qwenvl_inputs(
                 images=self._to_pil_images(images),

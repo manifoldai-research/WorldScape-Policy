@@ -22,7 +22,6 @@ from worldscape_policy.training.objective import (
     LossResult,
     ObjectiveInputs,
     ObjectiveResult,
-    PlanningCELoss,
     SemanticForcingLoss,
     VideoFlowLoss,
 )
@@ -72,7 +71,6 @@ __all__ = [
     "NoOpTrainingCallback",
     "ObjectiveInputs",
     "ObjectiveResult",
-    "PlanningCELoss",
     "PromptSchedule",
     "PromptScheduleResult",
     "SemanticForcingLoss",

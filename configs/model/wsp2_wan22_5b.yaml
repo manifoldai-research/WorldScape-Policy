@@ -5,6 +5,7 @@ model:
   initialization: ${oc.env:WSP_INITIALIZATION,auto}
   validate_checkpoint_artifacts: ${oc.decode:${oc.env:WSP_VALIDATE_CHECKPOINT_ARTIFACTS,true}}
   visual_input_range: uint8
+  vlm_lora_path: ${oc.decode:${oc.env:VLM_LORA_PATH,null}}
   training: true
   device: cuda
   model_config:

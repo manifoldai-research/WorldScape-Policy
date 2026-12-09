@@ -25,6 +25,7 @@ from evals.agilex.robot import (
     LegacyAgileXRobotAdapter,
     ensure_agilex_robot,
 )
+from evals.common.vlm_window import attach_window, checkpoint_window_history
 from evals.agilex.observation_adapter import (
     AgileXObservationAdapter,
     _STATE_KEY_ORDER,
@@ -47,6 +48,7 @@ from evals.common.schemas import (
 )
 from evals.common.suite import EpisodeSpec, EvaluationTask
 from worldscape_policy.action_space import parse_action_mode
+from worldscape_policy.conditioning.vlm.protocol import DEFAULT_MAX_HISTORY_FRAMES
 from worldscape_policy.embodiment import AGILEX, coalesce_embodiment, is_agilex_embodiment
 from worldscape_policy.rollout.session import PolicyRuntime
 from worldscape_policy.types import (
@@ -251,6 +253,7 @@ class RealRobotRunner:
         self.sleep = sleep
         self.last_result: EvaluationResult | None = None
         self.last_previews: tuple[ActionPreview, ...] = ()
+        self._vlm_window: np.ndarray | None = None
 
     def run(
         self,
@@ -309,6 +312,8 @@ class RealRobotRunner:
                     self._record_frame(config, frames, raw)
                 step_started = self.clock()
                 adapted = self.observation_adapter(raw)
+                if self._vlm_window is not None:
+                    attach_window(adapted.observation, self._vlm_window)
                 observation_finished = self.clock()
                 output: WorldActionOutput | None = None
                 accepted_segments = 0
@@ -631,10 +636,14 @@ class RealRobotRunner:
             use_history=config.use_history,
             num_history_frames=config.num_history_frames,
             action_mode=config.action_mode,
+            vlm_window_history=checkpoint_window_history(
+                getattr(self.runtime, "policy", None), config.mode
+            ),
         )
         while True:
             value = self.robot.try_observe(request)
             if value is not None:
+                self._vlm_window = value.vlm_window
                 return value.as_tuple()
             if self.clock() - started > config.observation_timeout_s:
                 if config.observation_timeout_policy == "raise":
@@ -920,29 +929,11 @@ def run_agilex_recipe(
         path = backend_config.get("path")
         if not path:
             raise ValueError("AgileX HDF5 transport requires backend_config.path")
-        robot: AgileXRobot = HDF5ReplayRobot(
-            path,
-            video_columns=backend_config.get("video_columns"),
-        )
     elif transport == "manifold":
         if not live_hardware:
             raise ValueError(
                 "Manifold transport requires explicit --live-hardware opt-in"
             )
-        from evals.agilex.server import NativeManifoldRobot
-
-        robot = LegacyAgileXRobotAdapter(
-            NativeManifoldRobot(
-                host=str(backend_config.get("host", "0.0.0.0")),
-                port=int(backend_config.get("port", 8887)),
-                node_name=str(backend_config.get("node_name", "wsp")),
-                model_width=int(backend_config.get("model_width", 640)),
-                model_height=int(backend_config.get("model_height", 480)),
-                use_wma_layout=bool(
-                    backend_config.get("use_wma_layout", False)
-                ),
-            )
-        )
     else:
         raise ValueError(f"Unknown AgileX transport: {transport!r}")
 
@@ -973,6 +964,34 @@ def run_agilex_recipe(
         raise ValueError(
             f"checkpoint mode is {checkpoint_primary_mode.value!r}, "
             f"not requested {mode.value!r}"
+        )
+    model_config, generation_config = _single_adapter_model_configs(checkpoint)
+    window_options = {}
+    if mode is InteractionMode.AUTO and model_config is not None:
+        vlm = model_config["model"]["condition_router"]["auto"]["vlm"].get("parameters", {})
+        if vlm.get("vlm_input_mode") == "joint_window":
+            window_options = {
+                "vlm_window_history": vlm.get("vlm_max_history_frames", DEFAULT_MAX_HISTORY_FRAMES),
+                "vlm_head_camera_key": backend_config.get("vlm_head_camera_key")
+                or vlm.get("vlm_head_camera_key"),
+            }
+    if transport == "hdf5":
+        robot: AgileXRobot = HDF5ReplayRobot(
+            path, video_columns=backend_config.get("video_columns"), **window_options,
+        )
+    else:
+        from evals.agilex.server import NativeManifoldRobot
+
+        robot = LegacyAgileXRobotAdapter(
+            NativeManifoldRobot(
+                host=str(backend_config.get("host", "0.0.0.0")),
+                port=int(backend_config.get("port", 8887)),
+                node_name=str(backend_config.get("node_name", "wsp")),
+                model_width=int(backend_config.get("model_width", 640)),
+                model_height=int(backend_config.get("model_height", 480)),
+                use_wma_layout=bool(backend_config.get("use_wma_layout", False)),
+                vlm_head_camera_key=window_options.get("vlm_head_camera_key"),
+            )
         )
     suite = TaskSuite.from_config(config)
     episodes = list(suite.episodes())
@@ -1013,7 +1032,6 @@ def run_agilex_recipe(
         uploaded_visual_prompt=uploaded_visual_prompt,
     )
     LOGGER.info("[WSP eval] Building policy on device: %s", device)
-    model_config, generation_config = _single_adapter_model_configs(checkpoint)
     pretrained_action_adapter_index = int(
         backend_config.get(
             "pretrained_action_adapter_index",

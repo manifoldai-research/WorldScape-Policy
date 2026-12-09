@@ -115,6 +115,9 @@ class EvaluationRunner:
     ) -> EvaluationEpisodeResult:
         mode = InteractionMode.parse(config.mode)
         self.runtime.reset(mode.value)
+        reset_window = getattr(self.adapter, "reset_vlm_window", None)
+        if callable(reset_window):
+            reset_window()
         started = self.clock()
         records: list[StepRecord] = []
         outputs: list[WorldActionOutput] = []

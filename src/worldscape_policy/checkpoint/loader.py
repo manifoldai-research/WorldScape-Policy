@@ -3,11 +3,13 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any
+from zipfile import is_zipfile
 
 import torch
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 
 from worldscape_policy.checkpoint.format import (
     NATIVE_ARTIFACT_SCHEMA_VERSION,
@@ -29,6 +31,31 @@ from worldscape_policy.checkpoint.weights_io import (
     save_checkpoint_state_dict,
 )
 from worldscape_policy.model_config import GenerationConfig, ModelConfig
+
+
+VLM_PARAMETERS_KEY = "model.condition_router.auto.vlm.parameters"
+
+
+def checkpoint_vlm_parameters(path: Path) -> DictConfig | None:
+    """Read VLM construction parameters from a native bundle or trainer checkpoint."""
+    if path.suffix == ".pt" and path.is_file():
+        # Only the saved recipe is needed. Avoid allocating a second copy of
+        # model and optimizer tensors when inspecting a native single-file checkpoint.
+        payload = torch.load(
+            path, map_location="meta", weights_only=True, mmap=is_zipfile(path)
+        )
+        recipe = payload.get("config") if isinstance(payload, Mapping) else None
+        model = recipe.get("model") if isinstance(recipe, Mapping) else None
+        model_config = model.get("model_config") if isinstance(model, Mapping) else None
+    elif (path / "model_config.yaml").is_file():
+        model_config = OmegaConf.load(path / "model_config.yaml")
+    elif (path / "config.json").is_file():
+        model_config = json.loads((path / "config.json").read_text()).get(
+            "worldscape_policy_model_config"
+        )
+    else:
+        return None
+    return OmegaConf.select(OmegaConf.create(model_config or {}), VLM_PARAMETERS_KEY)
 
 
 def source_checkpoint_fingerprint(path: str | Path) -> tuple[str, list[dict[str, Any]]]:

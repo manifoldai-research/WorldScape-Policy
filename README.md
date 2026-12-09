@@ -145,6 +145,20 @@ Training loads checkpoints in this order:
 
 Every saved `checkpoint-N/` is both resumable and evaluable. Evaluation requires the complete native directory, including `model.safetensors.index.json` and all `model-00001-of-0000N.safetensors` shards (or an unsharded `model.safetensors`), `checkpoint_manifest.json`, `transform_bundle.json`, and `.complete`. New checkpoints use 5 GB Hugging Face shards by default; override this with `CHECKPOINT_MAX_SHARD_SIZE` (for example, `10GB`).
 
+## VLM Fine-Tuning
+
+To train Qwen3-VL to predict the robot's next subtask, install the [VLM dependencies](docs/vlm-finetuning.md#optional-dependencies) and prepare a [planning JSONL file](docs/vlm-finetuning.md#train-on-your-data).
+
+```bash
+export VLM_MODEL="${WSP_MODEL_ROOT:-$PWD/models}/Qwen3-VL-4B-Instruct"
+hf download Qwen/Qwen3-VL-4B-Instruct --local-dir "$VLM_MODEL"
+export VLM_DATASET=/path/to/train.jsonl
+export VLM_OUTPUT_DIR="$PWD/outputs/vlm-sft"
+wsp-train --config configs/vlm/sft.yaml vlm.args.model_type=wsp_qwen3_vl_head
+```
+
+To use the resulting adapter in multi-frame Auto WAM training, set `VLM_LORA_PATH` to the MS-Swift checkpoint directory containing `adapter_config.json`. WAM training keeps both Qwen and the adapter frozen.
+
 ## 🚀 Real-Robot Fine-Tuning on Your Own Data
 
 AgileX post-training consumes HDF5 episodes with synchronized head, left-wrist, and right-wrist images, EEF state/actions, and task/subtask metadata. Set the common inputs first:
@@ -167,6 +181,7 @@ Configuration:
 - `WSP_MODE=auto` for autonomous planning
 - `WSP_MODE=interactive` for direct instruction following
 
+For AgileX Auto training with the default multi-frame prompt, install the [VLM dependencies](docs/vlm-finetuning.md#optional-dependencies).
 See [Post-training: Text-instruction prompts](docs/posttraining.md#text-instruction-prompts)
 for prompt templates, source-field parsing, and semantic-target handling.
 
@@ -306,6 +321,7 @@ See `experiments/robotwin/README.md` for single-task and manager examples. RoboT
 
 - [Architecture](docs/architecture.md)
 - [Data-preparation](tools/data/README.md)
+- [VLM fine-tuning](docs/vlm-finetuning.md)
 - [Post-training](docs/posttraining.md)
 - [Evaluation](docs/evaluation.md)
 - [Policy-server](docs/server.md)
@@ -315,6 +331,7 @@ See `experiments/robotwin/README.md` for single-task and manager examples. RoboT
 ## 🙏 Acknowledgements
 
 - [Qwen3-VL](https://github.com/QwenLM/Qwen3-VL)
+- [MS-Swift](https://github.com/modelscope/ms-swift)
 - [DreamZero](https://github.com/dreamzero0/dreamzero)
 - [FastWAM](https://github.com/yuantianyuan01/FastWAM)
 - [Wan2.2](https://github.com/Wan-Video/Wan2.2)

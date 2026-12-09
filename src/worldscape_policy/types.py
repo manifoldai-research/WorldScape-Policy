@@ -35,6 +35,8 @@ class ObservationBatch:
     embodiment_id: Tensor
     vlm_history_images: Tensor | None = None
     vlm_history_mask: Tensor | None = None
+    vlm_window: Tensor | None = None
+    vlm_window_mask: Tensor | None = None
 
     def validate(self) -> None:
         if self.images.ndim != 6:
@@ -58,6 +60,15 @@ class ObservationBatch:
                     f"{name} batch size {tensor.shape[0]} does not match images batch size "
                     f"{batch_size}"
                 )
+        window, mask = self.vlm_window, self.vlm_window_mask
+        if window is not None or mask is not None:
+            if (
+                window is None or mask is None
+                or window.ndim != 5 or window.dtype != torch.uint8
+                or window.size(0) != batch_size or mask.shape != window.shape[:2]
+                or mask.dtype != torch.bool
+            ):
+                raise ValueError("Invalid vlm_window or its validity mask")
         if (self.vlm_history_images is None) != (self.vlm_history_mask is None):
             raise ValueError(
                 "vlm_history_images and vlm_history_mask must be provided together"

@@ -16,6 +16,7 @@ from worldscape_policy.checkpoint.transforms import (
 from worldscape_policy.data.video_preprocessing import validate_vlm_preprocessing
 from worldscape_policy.visual_mosaic import (
     DiffusionViewLayout,
+    checkpoint_diffusion_view_layout,
     validate_diffusion_view_layout,
 )
 
@@ -48,7 +49,7 @@ def load_robotwin2_checkpoint_metadata(
         raise ValueError("Invalid RoboTwin2 checkpoint inference metadata") from exc
     if isinstance(horizon, bool) or horizon not in {24, 48}:
         raise ValueError("RoboTwin2 checkpoint action_horizon must be 24 or 48")
-    layout = validate_diffusion_view_layout(
+    layout = checkpoint_diffusion_view_layout(
         layout, path="RoboTwin2 checkpoint diffusion_view_layout"
     )
     return RoboTwin2CheckpointMetadata(int(horizon), layout, preprocessing)

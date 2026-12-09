@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import pytest
 import torch
 from torch import nn
 
@@ -10,7 +9,6 @@ from worldscape_policy.training.objective import (
     AlignmentLoss,
     CompositeObjective,
     ObjectiveInputs,
-    PlanningCELoss,
     SemanticForcingLoss,
     VideoFlowLoss,
 )
@@ -96,31 +94,6 @@ def test_alignment_and_semantic_forcing_have_teacher_only_gradient() -> None:
     assert target.grad is None
 
 
-def test_planning_ce_truncates_and_ignores_labels_like_legacy() -> None:
-    logits = torch.tensor(
-        [[[4.0, 0.0], [0.0, 4.0], [4.0, 0.0]]], requires_grad=True
-    )
-    labels = torch.tensor([[0, -100]])
-
-    result = PlanningCELoss()(logits, labels)
-    expected = torch.nn.functional.cross_entropy(
-        logits[:, :2].reshape(-1, 2),
-        labels.reshape(-1),
-        ignore_index=-100,
-    )
-
-    torch.testing.assert_close(result.loss, expected)
-    assert result.metrics["valid_tokens"].item() == 1
-
-
-def test_planning_ce_fails_closed_without_supervised_tokens() -> None:
-    with pytest.raises(ValueError, match="no supervised tokens"):
-        PlanningCELoss()(
-            torch.zeros(1, 2, 3),
-            torch.full((1, 2), -100),
-        )
-
-
 def test_composite_uses_plan_weights() -> None:
     inputs = ObjectiveInputs(
         video_prediction=torch.ones(1, 1, 1),
@@ -129,13 +102,10 @@ def test_composite_uses_plan_weights() -> None:
         action_target=torch.zeros(1, 1, 1),
         semantic_prediction=torch.tensor([[1.0, 0.0]]),
         semantic_target=torch.tensor([[0.0, 1.0]]),
-        planning_logits=torch.tensor([[[2.0, 0.0]]]),
-        planning_labels=torch.tensor([[0]]),
     )
     objective = CompositeObjective(
         world_flow_weight=2.0,
         semantic_forcing_weight=3.0,
-        planning_ce_weight=4.0,
     )
 
     result = objective(inputs)
@@ -143,7 +113,6 @@ def test_composite_uses_plan_weights() -> None:
         result.terms["action_flow"].loss
         + 2.0 * result.terms["video_flow"].loss
         + 3.0 * result.terms["semantic_forcing"].loss
-        + 4.0 * result.terms["planning_ce"].loss
     )
 
     torch.testing.assert_close(result.loss, expected)
@@ -151,7 +120,6 @@ def test_composite_uses_plan_weights() -> None:
         "action_flow",
         "video_flow",
         "semantic_forcing",
-        "planning_ce",
     }
 
 

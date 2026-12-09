@@ -7,7 +7,7 @@ from typing import Any, Literal
 from worldscape_policy.data.video_preprocessing import validate_vlm_preprocessing
 from worldscape_policy.visual_mosaic import (
     DiffusionViewLayout,
-    validate_diffusion_view_layout,
+    checkpoint_diffusion_view_layout,
 )
 
 MODEL_CONFIG_SCHEMA_VERSION = "1"
@@ -336,7 +336,7 @@ class VisualMemoryConfig:
             raise ValueError(
                 f"{path}.persistent_prompt must be 'none' or 'goal_or_demo'"
             )
-        layout = validate_diffusion_view_layout(
+        layout = checkpoint_diffusion_view_layout(
             raw["diffusion_view_layout"], path=f"{path}.diffusion_view_layout"
         )
 
@@ -512,10 +512,7 @@ class NativeModel:
             )
             is not True
         ):
-            raise ValueError(
-                "Auto native parity requires enable_planning_branch=true; "
-                "planning CE weight is configured independently"
-            )
+            raise ValueError("Auto native parity requires enable_planning_branch=true")
         return result
 
 

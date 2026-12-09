@@ -18,6 +18,7 @@ for _path in (PROJECT_ROOT, PROJECT_ROOT / "src"):
     if str(_path) not in sys.path:
         sys.path.insert(0, str(_path))
 
+from evals.common.vlm_window import HeadFrameHistory, JointWindowInputs, attach_window
 from evals.robotwin2.adapter import RoboTwin2Adapter
 from evals.robotwin2.checkpoint import (
     load_robotwin2_checkpoint_transform,
@@ -85,6 +86,9 @@ def configure_inference_precision(
 class WSP2RoboTwinPolicy:
     """RoboTwin ``eval_policy.py`` bridge backed by one persistent WSP2 model."""
 
+    _vlm_camera: str | None = None
+    _head_history: HeadFrameHistory | None = None
+
     def __init__(self, usr_args: dict[str, Any]) -> None:
         checkpoint = Path(str(usr_args["ckpt_setting"])).expanduser().resolve()
         if not checkpoint.is_dir():
@@ -142,6 +146,7 @@ class WSP2RoboTwinPolicy:
             expected_action_horizon=self.action_horizon,
             device=self.device,
             expected_mode=self.mode,
+            vlm_pretrained_path=usr_args.get("vlm_pretrained_path"),
             vlm_cot_prompt=self.vlm_cot_prompt,
             validate_checkpoint_artifacts=_parse_bool(
                 usr_args.get("validate_checkpoint_artifacts", False)
@@ -156,6 +161,24 @@ class WSP2RoboTwinPolicy:
             if kernel_config is None:
                 raise RuntimeError("Auto mode could not locate the WAM kernel config")
             kernel.config = replace(kernel_config, cfg_scale=1.0)
+        window = JointWindowInputs.from_policy(policy, self.mode)
+        if window is not None:
+            key = window.simulator_camera_key(
+                "head_camera", usr_args.get("vlm_head_camera_key")
+            )
+            key = key.removeprefix("observation.").removesuffix(".rgb")
+            self._vlm_camera = {
+                "cam_high": "head_camera",
+                "cam_head": "head_camera",
+                "head": "head_camera",
+                "top": "head_camera",
+                "cam_left_wrist": "left_camera",
+                "cam_right_wrist": "right_camera",
+                "left": "left_camera",
+                "right": "right_camera",
+            }.get(key, key)
+            if window.history:
+                self._head_history = HeadFrameHistory(window.history)
         self.runtime = PolicyRuntime(policy)
         self.adapter = RoboTwin2Adapter(
             checkpoint_transform=transform,
@@ -199,19 +222,31 @@ class WSP2RoboTwinPolicy:
         )
 
     @staticmethod
-    def _camera_frames(
-        observation: dict[str, Any],
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        data = observation["observation"]
-        frames = tuple(
-            np.asarray(data[name]["rgb"], dtype=np.uint8)
-            for name in ("head_camera", "left_camera", "right_camera")
-        )
-        if any(frame.ndim != 3 or frame.shape[-1] != 3 for frame in frames):
+    def _camera_frame(observation: dict[str, Any], name: str) -> np.ndarray:
+        frame = np.asarray(observation["observation"][name]["rgb"], dtype=np.uint8)
+        if frame.ndim != 3 or frame.shape[-1] != 3:
             raise ValueError(
                 "RoboTwin camera observations must be individual HWC RGB frames"
             )
-        return frames  # type: ignore[return-value]
+        return frame
+
+    @classmethod
+    def _camera_frames(
+        cls, observation: dict[str, Any],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        return tuple(
+            cls._camera_frame(observation, name)
+            for name in ("head_camera", "left_camera", "right_camera")
+        )  # type: ignore[return-value]
+
+    def _vlm_frame(self, observation: dict[str, Any]) -> np.ndarray:
+        cameras = observation["observation"]
+        if self._vlm_camera not in cameras:
+            raise KeyError(
+                f"RoboTwin VLM camera {self._vlm_camera!r} is missing. "
+                f"Set vlm_head_camera_key to a live camera from {sorted(cameras)}."
+            )
+        return self._camera_frame(observation, self._vlm_camera)
 
     def _policy_observation(
         self,
@@ -278,6 +313,14 @@ class WSP2RoboTwinPolicy:
             device=self.device,
             observation_step=getattr(self, "episode_action_steps", 0),
         )
+        if self._vlm_camera is not None:
+            current_frame = self._vlm_frame(observation)
+            if self._head_history is None:
+                window = current_frame[None]
+            else:
+                self._head_history.append(current_frame, step=self.episode_action_steps)
+                window = self._head_history.window()
+            attach_window(policy_observation, window)
         instruction = str(task_env.get_instruction())
         if self.mode is InteractionMode.INTERACTIVE:
             instruction = self.t5_prompt_template.format(
@@ -352,16 +395,19 @@ class WSP2RoboTwinPolicy:
             self.executed_in_chunk += 1
             self.episode_action_steps = getattr(self, "episode_action_steps", 0) + 1
 
+            sampled = None
             if self.executed_in_chunk % self.observation_interval == 0:
                 sampled = task_env.get_obs()
                 self._append_history_observation(sampled)
                 self._latest_observation = sampled
                 self._latest_observation_buffered = True
-            elif not self.skip_get_obs_within_replan:
+            elif self._head_history is not None or not self.skip_get_obs_within_replan:
                 # Preserve the legacy option to refresh simulator observations
                 # after every action. Only stride-aligned frames enter the
                 # model's training-aligned nine-frame history.
-                task_env.get_obs()
+                sampled = task_env.get_obs()
+            if self._head_history is not None:
+                self._head_history.append(self._vlm_frame(sampled), step=self.episode_action_steps)
 
         step_limit = getattr(task_env, "step_lim", None)
         episode_finished = bool(getattr(task_env, "eval_success", False))
@@ -395,6 +441,8 @@ class WSP2RoboTwinPolicy:
             if self.runtime.has_pending_prediction:
                 self.runtime.discard()
             self.runtime.reset(self.mode.value)
+        if self._head_history is not None:
+            self._head_history.reset()
         adapter_reset = getattr(getattr(self, "adapter", None), "reset", None)
         if callable(adapter_reset):
             adapter_reset()

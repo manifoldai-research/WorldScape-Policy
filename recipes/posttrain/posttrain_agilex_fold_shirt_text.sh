@@ -8,11 +8,11 @@ set -euo pipefail
 #   - text-only visual condition (VISUAL_PROMPT=none)
 #   - HDF5 event data with 4-chunk temporal packing
 #   - 33 packed video frames, 96 packed action steps, action horizon 24
-#   - VLM history: 8 frames, stride 24, window 192
+#   - Auto window: up to 8 historical head-camera frames plus the current frame
 #   - frozen VLM/T5, final-layer perception + AR planning tokens by default
-#   - optional trainable QFormer via VLM_TOKEN_MODE=qformer FREEZE_QFORMER=false
+#   - optional trainable QFormer via VLM_INPUT_MODE=per_frame VLM_TOKEN_MODE=qformer FREEZE_QFORMER=false
 #   - trainable projectors/WAM/action adapters/event memory
-#   - semantic forcing weight 0.001 on Auto-routed batches only; planning CE disabled
+#   - semantic forcing weight 0.001 on Auto-routed batches only
 #   - Auto ratio 0.5 through 30% progress, then 0.7
 #
 # Fold-specific defaults:

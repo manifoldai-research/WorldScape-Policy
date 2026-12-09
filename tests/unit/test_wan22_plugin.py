@@ -6,6 +6,7 @@ from torch import nn
 
 from worldscape_policy.conditioning import AutoPlanningFeatures
 from worldscape_policy.registry import Wan22PolicyBuildConfig, build_wan22_policy
+from worldscape_policy.rollout.session import PolicyRuntime
 from worldscape_policy.types import (
     ObservationBatch,
     PromptBatch,
@@ -15,6 +16,7 @@ from worldscape_policy.types import (
     WorldActionOutput,
 )
 from worldscape_policy.visual_mosaic import prepare_diffusion_mosaic
+from worldscape_policy.wam.wan22 import Wan22KernelConfig, Wan22LegacyExactKernel
 
 
 class FakeVLM(nn.Module):
@@ -131,7 +133,7 @@ class FakeKernel:
         return WorldActionOutput(action=torch.zeros(1, 2, 3)), next_state
 
 
-def _build_policy(*, visual_input_range="zero_one"):
+def _build_policy(*, visual_input_range="zero_one", vlm=None):
     vae = FakeVAE()
     image_encoder = FakeImageEncoder()
     kernel = FakeKernel()
@@ -140,7 +142,7 @@ def _build_policy(*, visual_input_range="zero_one"):
             num_frames=3,
             visual_input_range=visual_input_range,
         ),
-        vlm=FakeVLM(),
+        vlm=FakeVLM() if vlm is None else vlm,
         token_pooler=nn.Identity(),
         projector=nn.Linear(4, 4, bias=False),
         event_memory=FakeEventMemory(),
@@ -284,6 +286,73 @@ def test_auto_condition_is_cached_inside_window_and_refreshed_at_boundary():
         kernel.positive_conditions[0],
     )
     assert third.next_memory.perception_tokens.shape[1] == 2
+
+
+@pytest.mark.parametrize("max_chunk_size", [1, 2])
+def test_joint_window_updates_vlm_each_chunk_and_caches_wam_conditions(max_chunk_size):
+    seen_windows = []
+
+    class WindowVLM(nn.Module):
+        vlm_input_mode = "joint_window"
+
+        def encode_planning(self, *, vlm_window, **kwargs):
+            seen_windows.append(vlm_window[0, :, 0, 0, 0].tolist())
+            current = vlm_window[:, -1, 0, 0, 0].float().view(1, 1, 1).expand(1, 1, 4)
+            return AutoPlanningFeatures(
+                perception_features=current,
+                planning_features=current + 100,
+                negative_perception_features=-current,
+                negative_planning_features=-current - 100,
+                history_perception_features=current.unsqueeze(1),
+                history_mask=torch.ones(1, 1, dtype=torch.bool),
+                task_embedding=current[:, 0],
+            )
+
+    policy, _, _, kernel = _build_policy(vlm=WindowVLM())
+    policy.condition_router.auto.projector = nn.Identity()
+    policy.wam.core.max_chunk_size = max_chunk_size
+    policy.wam.core.local_attn_size = 2
+    native_kernel = Wan22LegacyExactKernel(
+        Wan22KernelConfig(
+            num_train_timesteps=1000,
+            num_inference_steps=2,
+            num_frame_per_block=2,
+            action_horizon=24,
+        )
+    )
+    kernel.prepare_inference_state = native_kernel.prepare_inference_state
+    runtime = PolicyRuntime(policy)
+    runtime.reset("auto")
+    generator = torch.Generator().manual_seed(0)
+    prompts = PromptBatch(vlm_planning_text=["plan"], negative_vlm_text=["avoid"])
+
+    def predict(frame, expected):
+        observation = _observation()
+        observation.images = observation.images[:, :1].expand(-1, 9, -1, -1, -1, -1)
+        window = torch.tensor([frame - 1, frame], dtype=torch.uint8)
+        observation.vlm_window = window.view(1, 2, 1, 1, 1).expand(1, 2, 3, 4, 4)
+        observation.vlm_window_mask = torch.ones(1, 2, dtype=torch.bool)
+        output = runtime.predict(observation=observation, prompts=prompts, generator=generator)
+        assert kernel.positive_conditions[-1][0, :2, 0].tolist() == [expected, expected + 100]
+        assert kernel.negative_conditions[-1][0, :2, 0].tolist() == [-expected, -expected - 100]
+        return output
+
+    runtime.commit(predict(1, 1))
+    runtime.reset("auto")
+    runtime.commit(predict(2, 2))
+    prompts.negative_vlm_text = ["new instruction"]
+    runtime.commit(predict(3, 3))
+    expected = 4 if max_chunk_size == 1 else 3
+    second = predict(4, expected)
+    assert second.next_visual_memory.wam_state.current_start_frame == max_chunk_size
+    runtime.commit(second)
+    # Discard the first proposal for the new window. Its replacement uses its own frames.
+    predict(5, 5)
+    runtime.discard()
+    assert runtime.event_memory is not None
+    assert runtime.event_memory.cached_cross_attention_tokens[0, 0, 0] == expected
+    runtime.commit(predict(6, 6))
+    assert seen_windows == [[frame - 1, frame] for frame in range(1, 7)]
 
 
 def test_prompt_change_resets_causal_and_event_windows():

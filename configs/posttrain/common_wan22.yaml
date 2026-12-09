@@ -68,7 +68,6 @@ objective:
   _target_: worldscape_policy.training.objective.CompositeObjective
   world_flow_weight: 1.0
   semantic_forcing_weight: 0.0
-  planning_ce_weight: 0.0
 
 trainer:
   # Used by the native optimizer path; DeepSpeed applies its own clipping.

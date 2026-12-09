@@ -8,6 +8,9 @@ from typing import Any
 
 import numpy as np
 
+from evals.common.vlm_window import HeadFrameHistory
+from worldscape_policy.data.vlm_window import PACKED_VIDEO_KEYS
+from evals.agilex.robot import AgileXRobotObservation
 from evals.agilex.observation_adapter import (
     manifold_eef6d_state,
     manifold_joint_state,
@@ -30,6 +33,23 @@ _CAMERAS = (
 )
 
 
+def _vlm_packet_camera(key: str | None) -> str:
+    if key is None or key in PACKED_VIDEO_KEYS:
+        return "img_front"
+    name = key.rsplit(".", 1)[-1]
+    for camera, aliases in (
+        ("img_front", ("head", "top", "head_camera", "cam_high", "cam_head", "front")),
+        ("img_left", ("left", "left_wrist", "cam_left", "cam_left_wrist")),
+        ("img_right", ("right", "right_wrist", "cam_right", "cam_right_wrist")),
+    ):
+        if name == camera or name in aliases:
+            return camera
+    raise ValueError(
+        f"Unknown AgileX VLM camera {key!r}. Set backend_config.vlm_head_camera_key "
+        "to img_front, img_left, or img_right."
+    )
+
+
 class NativeManifoldRobot:
     """Manifold HTTP transport implementing the historical adapter methods."""
 
@@ -43,12 +63,14 @@ class NativeManifoldRobot:
         model_width: int = 640,
         model_height: int = 480,
         use_wma_layout: bool = False,
+        vlm_head_camera_key: str | None = None,
     ) -> None:
         if http_protocol is None:
             raise ImportError(
                 "AgileX Manifold transport requires the optional manifold_msg "
                 "package available in the robot deployment environment"
             ) from _IMPORT_ERROR
+        self._vlm_camera = _vlm_packet_camera(vlm_head_camera_key)
         self._server = http_protocol.Server(
             host=host, port=port, node_name=node_name
         )
@@ -56,9 +78,11 @@ class NativeManifoldRobot:
             self._server.updateModelInfo(model_width, model_height, 4, 0.1)
         else:
             self._server.updateModelInfo(model_width, model_height, 1, 1)
+        self._head_history: HeadFrameHistory | None = None
         self._context_frames = {output: [] for _, output in _CAMERAS}
 
     def reset_episode(self) -> None:
+        self._head_history = None
         for frames in self._context_frames.values():
             frames.clear()
 
@@ -67,12 +91,14 @@ class NativeManifoldRobot:
         use_history: bool = False,
         num_history_frames: int = 4,
         action_mode: str = "eef",
+        vlm_window_history: int | None = None,
     ):
         while True:
             value = self.try_read_observation(
                 use_history=use_history,
                 num_history_frames=num_history_frames,
                 action_mode=action_mode,
+                vlm_window_history=vlm_window_history,
             )
             if value is not None:
                 return value
@@ -83,11 +109,24 @@ class NativeManifoldRobot:
         use_history: bool = False,
         num_history_frames: int = 4,
         action_mode: str = "eef",
+        vlm_window_history: int | None = None,
     ):
         if not self._server.model_input_queue:
             return None
-        observation = self._server.model_input_queue[-1]
-        self._server.model_input_queue.clear()
+        queue = self._server.model_input_queue
+        if vlm_window_history is None or self._head_history is None:
+            # At reset only the most recent packet anchors the new episode.
+            observation = queue[-1]
+            queue.clear()
+            if vlm_window_history is not None:
+                self._head_history = HeadFrameHistory(vlm_window_history)
+                self._head_history.append(observation[self._vlm_camera][-1])
+        else:
+            # Earlier images within a packet can overlap the previous one.
+            # Each queued packet contributes its current head frame once.
+            for _ in range(len(queue)):
+                observation = queue.pop(0) if isinstance(queue, list) else queue.popleft()
+                self._head_history.append(observation[self._vlm_camera][-1])
         cameras = sample_camera_frames(
             (
                 observation["img_front"],
@@ -102,6 +141,10 @@ class NativeManifoldRobot:
             if action_mode == "joint"
             else manifold_eef6d_state(observation)
         )
+        if vlm_window_history is not None:
+            return AgileXRobotObservation(
+                *cameras, state, observation["timestamp"], vlm_window=self._head_history.window()
+            )
         return cameras[0], cameras[1], cameras[2], state, observation["timestamp"]
 
     def send_end_pose_action(

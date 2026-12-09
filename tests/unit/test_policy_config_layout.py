@@ -296,6 +296,7 @@ def test_two_stage_mixed_pretrain_contracts(monkeypatch):
     stage2_vlm = (
         stage2.model.model_config.model.condition_router.auto.vlm.parameters
     )
+    assert stage2_vlm.vlm_input_mode == "per_frame"
     assert stage2_vlm.vlm_token_mode == "last"
     assert "freeze_vlm" not in stage2_vlm
     assert "freeze_qformer" not in stage2_vlm
@@ -393,6 +394,21 @@ def _expected_deepspeed(mode: str) -> dict:
             "stage3_gather_16bit_weights_on_model_save": True,
         }
     return {**common, "zero_optimization": zero}
+
+
+def test_h48_and_explicit_per_frame_posttraining(monkeypatch):
+    recipe = load_composed_config(CONFIGS / "posttrain" / "robotwin2_h48_auto.yaml")
+    config = resolve_config_profiles(recipe)
+    params = config.model.model_config.model.condition_router.auto.vlm.parameters
+    assert params.vlm_input_mode == "per_frame"
+    assert params.planning_num_tokens == 8
+
+    monkeypatch.setenv("VLM_INPUT_MODE", "per_frame")
+    recipe = load_composed_config(CONFIGS / "posttrain" / "agilex.yaml")
+    config = resolve_config_profiles(
+        recipe, overrides=OmegaConf.from_dotlist(["selectors.mode=auto"])
+    )
+    assert config.model.model_config.model.condition_router.auto.vlm.parameters.vlm_input_mode == "per_frame"
 
 
 def test_all_48_posttrain_selector_combinations_preserve_exact_routing(monkeypatch):
@@ -502,6 +518,9 @@ def test_all_48_posttrain_selector_combinations_preserve_exact_routing(monkeypat
         else:
             vlm = config.model.model_config.model.condition_router.auto.vlm.parameters
             projector = config.model.model_config.model.condition_router.auto.projector
+            assert vlm.vlm_input_mode == ("per_frame" if platform == "robotwin2" else "joint_window")
+            assert vlm.vlm_max_history_frames == 8
+            assert config.model.vlm_lora_path is None
             assert vlm.vlm_token_mode == "last"
             assert "freeze_vlm" not in vlm
             assert "freeze_qformer" not in vlm

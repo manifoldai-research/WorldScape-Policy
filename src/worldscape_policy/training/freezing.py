@@ -141,6 +141,7 @@ class FreezePolicy:
         optimizer_group: Callable[[str], str | None] | None = None,
         initialization_source: Callable[[str], str | None] | None = None,
         unused_module_paths: tuple[str, ...] | list[str] = (),
+        frozen_module: nn.Module | None = None,
     ) -> FreezeReport:
         discovered_unused = list(unused_module_paths)
         for module_path, module in model.named_modules():
@@ -169,9 +170,12 @@ class FreezePolicy:
             )
 
         records: list[ParameterFreezeRecord] = []
+        frozen_parameters = set(frozen_module.parameters()) if frozen_module is not None else set()
         for name, parameter in model.named_parameters():
             rule = self._rule_for_parameter(name, matched_paths)
-            if rule is not None:
+            if parameter in frozen_parameters:
+                parameter.requires_grad_(False)
+            elif rule is not None:
                 parameter.requires_grad_(not rule.frozen)
             records.append(
                 ParameterFreezeRecord(

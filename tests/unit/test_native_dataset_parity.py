@@ -111,11 +111,11 @@ def test_training_video_pipeline_replays_parameters_across_frames():
 def test_native_hdf5_reader_composes_packing_context_and_history(tmp_path):
     h5py = pytest.importorskip("h5py")
     path = tmp_path / "episode.hdf5"
-    length = 124
+    length = 171
     frames = np.arange(length, dtype=np.uint8)[:, None, None, None]
     frames = np.broadcast_to(frames, (length, 2, 3, 3)).copy()
     with h5py.File(path, "w") as handle:
-        handle.create_dataset("is_exec", data=[False] * 3 + [True] * 121)
+        handle.create_dataset("is_exec", data=[False] * 50 + [True] * 121)
         handle.create_dataset("observation/camera/head", data=frames)
         handle.create_dataset(
             "observation/state", data=np.arange(length, dtype=np.float32)[:, None]
@@ -144,6 +144,13 @@ def test_native_hdf5_reader_composes_packing_context_and_history(tmp_path):
     assert sample.history_head_frames.shape == (2, 2, 3, 3)
     assert sample.source_indices is not None
     np.testing.assert_array_equal(sample.source_indices["anchors"], [0, 24, 48, 72])
+
+    joint = NativeHDF5Dataset(
+        tmp_path, temporal_packing=True, history_num_frames=0, vlm_window_history=8,
+    )
+    from_shard = joint.get_from_shard(0, joint.load_shard(0, 1))
+    for item in (joint[0], from_shard):
+        np.testing.assert_array_equal(item.observations["vlm_window"][:, 0, 0, 0], [50])
 
 
 def test_native_hdf5_index_cache_and_step_stride(tmp_path):

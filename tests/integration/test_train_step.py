@@ -4,6 +4,7 @@ from pathlib import Path
 
 import h5py
 import numpy as np
+import pytest
 import torch
 from omegaconf import OmegaConf
 from torch import nn
@@ -42,7 +43,6 @@ class FakeNumericalPolicy(nn.Module):
         self.video_scale = nn.Parameter(torch.tensor(0.1))
         self.action_scale = nn.Parameter(torch.tensor(0.1))
         self.semantic = nn.Parameter(torch.zeros(1, 3, 4))
-        self.planning = nn.Parameter(torch.zeros(1, 2, 5))
         self.visual_memory = _VisualMemory()
         self.register_buffer("auto_examples", torch.zeros((), dtype=torch.long))
         self.register_buffer("interactive_examples", torch.zeros((), dtype=torch.long))
@@ -53,12 +53,8 @@ class FakeNumericalPolicy(nn.Module):
         metrics = {}
         if mode is InteractionMode.AUTO:
             self.auto_examples.add_(batch_size)
-            labels_text = kwargs["prompts"].planning_labels_text
-            if labels_text is None or len(labels_text) != batch_size:
-                raise AssertionError("planning label text did not reach Auto conditioning")
             metrics = {
                 "semantic_prediction": self.semantic.expand(batch_size, -1, -1),
-                "planning_logits": self.planning.expand(batch_size, -1, -1),
             }
         else:
             self.interactive_examples.add_(batch_size)
@@ -110,8 +106,6 @@ def _write_episode(path: Path, offset: int) -> None:
             "action", data=np.arange(12, dtype=np.float32).reshape(4, 3)
         )
         handle.create_dataset("event_instruction", data=np.bytes_("place the cup"))
-        handle.create_dataset("planning_labels_text", data=np.bytes_("reach; grasp; place"))
-        handle.create_dataset("planning_labels", data=np.asarray([1, 3], dtype=np.int64))
         handle.create_dataset(
             "semantic_target",
             data=np.arange(12, dtype=np.float32).reshape(3, 4) / 12,
@@ -119,11 +113,11 @@ def _write_episode(path: Path, offset: int) -> None:
         handle.create_dataset(
             "semantic_mask", data=np.asarray([True, True, True])
         )
-        handle.create_dataset("goal_image", data=frames[-1, 0])
+        handle.create_dataset("meta/is_exec", data=[False, True, True, True])
 
 
-def _config(data_root: Path, checkpoint_dir: Path, resume: Path | None = None):
-    target = "tests.integration.test_train_step"
+def _config(data_root: Path, checkpoint_dir: Path, resume: Path | None = None, *, accumulation: int = 1):
+    target = __name__
     return OmegaConf.create(
         {
             "model": {"_target_": f"{target}.FakeNumericalPolicy"},
@@ -146,7 +140,7 @@ def _config(data_root: Path, checkpoint_dir: Path, resume: Path | None = None):
                     "max_event_chunks": 1,
                     "history_num_frames": 1,
                     "temporal_packing": False,
-                    "context_sampling_mode": None,
+                    "ctx_head_only": True,
                 },
                 "mode": "auto",
                 "batch_size": 2,
@@ -157,7 +151,6 @@ def _config(data_root: Path, checkpoint_dir: Path, resume: Path | None = None):
                     "worldscape_policy.training.objective.CompositeObjective"
                 ),
                 "semantic_forcing_weight": 0.2,
-                "planning_ce_weight": 0.3,
             },
             "prompt_schedule": {
                 "enabled": True,
@@ -171,8 +164,13 @@ def _config(data_root: Path, checkpoint_dir: Path, resume: Path | None = None):
                             "_target_": (
                                 "worldscape_policy.training.prompt_schedule.Stage"
                             ),
+                            "end": 0.5,
+                            "auto_ratio": 0.0,
+                        },
+                        {
+                            "_target_": "worldscape_policy.training.prompt_schedule.Stage",
                             "end": 1.0,
-                            "auto_ratio": 0.5,
+                            "auto_ratio": 1.0,
                         }
                     ],
                 },
@@ -183,11 +181,12 @@ def _config(data_root: Path, checkpoint_dir: Path, resume: Path | None = None):
                     "_target_": (
                         "worldscape_policy.training.freezing.NativeFreezeConfig"
                     ),
-                    "vlm": False,
+                    "vlm": True,
                     "t5": False,
                     "vae": False,
                 },
             },
+            "trainer": {"gradient_accumulation_steps": accumulation},
             "training": {
                 "max_steps": 2,
                 "save_every": 1,
@@ -200,7 +199,19 @@ def _config(data_root: Path, checkpoint_dir: Path, resume: Path | None = None):
     )
 
 
-def test_native_cpu_train_step_and_exact_save_resume(tmp_path: Path) -> None:
+@pytest.mark.parametrize("source", ["recipe", "environment"])
+def test_wam_training_rejects_obsolete_lora_training(tmp_path, monkeypatch, source):
+    config = _config(tmp_path, tmp_path / "checkpoints")
+    if source == "recipe":
+        config.training.train_vlm_lora = True
+    else:
+        monkeypatch.setenv("TRAIN_VLM_LORA", "true")
+    with pytest.raises(ValueError, match="frozen VLM"):
+        run_config(config)
+
+
+@pytest.mark.parametrize("accumulation", [1, 2])
+def test_native_cpu_train_step_and_exact_save_resume(tmp_path: Path, accumulation: int) -> None:
     data_root = tmp_path / "episodes"
     data_root.mkdir()
     _write_episode(data_root / "episode_000.hdf5", 0)
@@ -208,7 +219,12 @@ def test_native_cpu_train_step_and_exact_save_resume(tmp_path: Path) -> None:
     checkpoint_dir = tmp_path / "checkpoints"
 
     torch.manual_seed(0)
-    uninterrupted = run_config(_config(data_root, checkpoint_dir))
+    first = _config(data_root, checkpoint_dir, accumulation=accumulation)
+    # Exercise the inactive options serialized by earlier frozen-WAM recipes.
+    first.objective.planning_ce_weight = 0
+    first.objective.vlm_sft_weight = 1.0
+    first.training.train_vlm_lora = False
+    uninterrupted = run_config(first)
     expected = {
         name: value.detach().clone()
         for name, value in uninterrupted.policy.state_dict().items()
@@ -221,14 +237,13 @@ def test_native_cpu_train_step_and_exact_save_resume(tmp_path: Path) -> None:
     assert uninterrupted.policy.interactive_examples.item() > 0
     assert uninterrupted.policy.video_scale.grad is not None
     assert uninterrupted.policy.semantic.grad is not None
-    assert uninterrupted.policy.planning.grad is not None
 
     torch.manual_seed(999)
     resumed_checkpoint_dir = tmp_path / "resumed-checkpoints"
-    resumed = run_config(_config(data_root, resumed_checkpoint_dir, step_one))
+    resumed = run_config(_config(data_root, resumed_checkpoint_dir, step_one, accumulation=accumulation))
 
     assert resumed.step == 2
-    assert resumed.data_batches_consumed == 2
+    assert resumed.data_batches_consumed == 2 * accumulation
     for name, value in resumed.policy.state_dict().items():
         torch.testing.assert_close(value, expected[name])
     final_step = resumed_checkpoint_dir / "checkpoint-2"
@@ -241,6 +256,6 @@ def test_native_cpu_train_step_and_exact_save_resume(tmp_path: Path) -> None:
     assert payload["step"] == 2
     assert payload["prompt_schedule"]["position"] == 2
 
-    completed = run_config(_config(data_root, resumed_checkpoint_dir, final_step))
+    completed = run_config(_config(data_root, resumed_checkpoint_dir, final_step, accumulation=accumulation))
     assert completed.step == 2
     assert not (resumed_checkpoint_dir / "final").exists()

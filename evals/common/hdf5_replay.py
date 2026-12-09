@@ -11,6 +11,7 @@ from evals.agilex.robot import (
     HDF5ReplayRobot,
 )
 from evals.common.protocols import RolloutInput
+from evals.common.vlm_window import JointWindowInputs, attach_window, prepare_wam_inputs
 from worldscape_policy.rollout.runner import (
     RolloutConfig,
     RolloutRunner,
@@ -34,6 +35,7 @@ class HDF5ReplayConfig:
     use_history: bool = True
     num_history_frames: int = 4
     action_mode: str = "eef"
+    vlm_head_camera_key: str | None = None
 
 
 def run_hdf5_replay(
@@ -44,7 +46,10 @@ def run_hdf5_replay(
 ) -> list[WorldActionOutput]:
     """Run the native transactional policy against the validated HDF5 robot."""
 
-    robot = HDF5ReplayRobot(config.path)
+    joint_window = JointWindowInputs.from_policy(runtime.policy, config.mode)
+    robot = HDF5ReplayRobot(
+        config.path, **(joint_window.hdf5_options(config.vlm_head_camera_key) if joint_window else {}),
+    )
     policy_parameter = next(runtime.policy.parameters(), None)
     policy_device = (
         policy_parameter.device if policy_parameter is not None else torch.device("cpu")
@@ -52,7 +57,7 @@ def run_hdf5_replay(
     max_steps = config.max_steps or robot.default_max_steps(rollout_steps=1)
     result = RolloutRunner(
         runtime,
-        _HDF5ObservationSource(robot, config, policy_device),
+        _HDF5ObservationSource(robot, config, policy_device, joint_window),
         _HDF5ActionExecutor(),
     ).run(
         RolloutConfig(mode=config.mode, max_steps=max_steps),
@@ -68,10 +73,12 @@ class _HDF5ObservationSource:
         robot: object,
         config: HDF5ReplayConfig,
         device: torch.device,
+        joint_window: JointWindowInputs | None = None,
     ) -> None:
         self._robot = robot
         self._config = config
         self._device = device
+        self._joint_window = joint_window
 
     def read(self, step_index: int) -> RolloutInput:
         del step_index
@@ -86,6 +93,8 @@ class _HDF5ObservationSource:
             left=value.left,
             right=value.right,
             state=value.state,
+            vlm_window=value.vlm_window,
+            joint_window=self._joint_window,
             embodiment_id=config.embodiment_id,
             device=self._device,
         )
@@ -131,27 +140,20 @@ def _to_observation_batch(
     state: dict[str, np.ndarray],
     embodiment_id: int,
     device: torch.device | str = "cpu",
+    vlm_window: np.ndarray | None = None,
+    joint_window: JointWindowInputs | None = None,
 ) -> ObservationBatch:
     videos = [_ensure_video(value) for value in (high, left, right)]
     if len({video.shape[0] for video in videos}) != 1:
         raise ValueError("Replay camera histories must have equal length")
     stacked = np.stack(videos, axis=1)
-    images = (
-        torch.from_numpy(stacked)
-        .permute(0, 1, 4, 2, 3)
-        .unsqueeze(0)
-        .float()
-        .div(255.0)
+    images, head_view, state_tensor = prepare_wam_inputs(
+        torch.from_numpy(stacked).permute(0, 1, 4, 2, 3).unsqueeze(0),
+        torch.from_numpy(videos[0][-1:]).permute(0, 3, 1, 2).unsqueeze(0),
+        torch.from_numpy(_flatten_state(state)).view(1, 1, -1),
+        joint_window,
     )
-    head_view = (
-        torch.from_numpy(videos[0][-1:])
-        .permute(0, 3, 1, 2)
-        .unsqueeze(0)
-        .float()
-        .div(255.0)
-    )
-    state_tensor = torch.from_numpy(_flatten_state(state)).view(1, 1, -1)
-    return ObservationBatch(
+    batch = ObservationBatch(
         images=images.to(device),
         head_view=head_view.to(device),
         proprioception=state_tensor.to(device),
@@ -159,6 +161,9 @@ def _to_observation_batch(
             [embodiment_id], dtype=torch.long, device=device
         ),
     )
+    if vlm_window is not None:
+        attach_window(batch, vlm_window)
+    return batch
 
 
 def _ensure_video(value: np.ndarray) -> np.ndarray:
