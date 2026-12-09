@@ -28,8 +28,13 @@ from worldscape_policy.data.adapters.common import (
     _state_and_action,
     _task_records,
     _temporal_labels,
+    _wam_camera_keys,
     np,
 )
+from worldscape_policy.data.vlm_window import (
+    CAMERA_PREFIXES, PACKED_VIDEO_KEYS, SINGULAR_IMAGE_PREFIXES, head_key, with_window,
+)
+
 
 class NativeHDF5Dataset(Dataset[EventSample]):
     """Read repository raw/GEAR HDF5 episodes as validated native samples."""
@@ -48,6 +53,8 @@ class NativeHDF5Dataset(Dataset[EventSample]):
         action_horizon: int = 24,
         max_event_chunks: int = 16,
         history_num_frames: int = 8,
+        vlm_window_history: int | None = None,
+        vlm_head_camera_key: str | None = None,
         history_stride: int = 24,
         history_window: int | None = None,
         temporal_packing: bool = False,
@@ -139,6 +146,8 @@ class NativeHDF5Dataset(Dataset[EventSample]):
         self.action_horizon = action_horizon
         self.max_event_chunks = max_event_chunks
         self.history_sampler = HistorySampler(history_num_frames, history_stride)
+        self.vlm_window_history = vlm_window_history
+        self.vlm_head_camera_key = vlm_head_camera_key
         self.history_window = history_window
         self.temporal_packing = temporal_packing
         self.temporal_anchor_index = temporal_anchor_index
@@ -273,12 +282,6 @@ class NativeHDF5Dataset(Dataset[EventSample]):
             episode_index for episode_index, _ in self.index[start:stop]
         )
         shard: dict[int, dict[str, np.ndarray]] = {}
-        camera_prefixes = (
-            "observations.images.",
-            "observation.images.",
-            "observations.camera.",
-            "observation.camera.",
-        )
         decoded_frames = 0
         read_decode_time = 0.0
         for episode_index in episode_indices:
@@ -288,12 +291,11 @@ class NativeHDF5Dataset(Dataset[EventSample]):
             # retained RGB arrays for all samples drawn from this shard.  Keep
             # that contract: caching only base64/JPEG strings makes each sample
             # re-decode the complete episode before temporal packing.
-            for key, value in tuple(arrays.items()):
-                if key.startswith(camera_prefixes):
-                    arrays[key] = self._maybe_resize_cached_frames(
-                        _image_sequence(value)
-                    )
-                    decoded_frames += int(arrays[key].shape[0])
+            if self.vlm_window_history is not None:
+                arrays["vlm_raw_head"] = arrays[head_key(arrays, self.vlm_head_camera_key)]
+            for key in _wam_camera_keys(arrays):
+                arrays[key] = self._maybe_resize_cached_frames(_image_sequence(arrays[key]))
+                decoded_frames += int(arrays[key].shape[0])
             state, action = _state_and_action(arrays, None)
             arrays["observation.eef6d"] = state
             arrays["action.eef6d"] = action
@@ -354,6 +356,7 @@ class NativeHDF5Dataset(Dataset[EventSample]):
         }
         source_lengths: list[int] = []
         image_lengths: list[int] = []
+        singular_image_lengths: list[int] = []
         with h5py.File(self.paths[episode_index], "r") as handle:
             def collect(name: str, value: Any) -> None:
                 if not isinstance(value, h5py.Dataset):
@@ -363,18 +366,10 @@ class NativeHDF5Dataset(Dataset[EventSample]):
                     arrays[key] = np.asarray(value[()])
                 if key in source_names and value.shape:
                     source_lengths.append(int(value.shape[0]))
-                if (
-                    key.startswith(
-                        (
-                            "observations.images.",
-                            "observation.images.",
-                            "observations.camera.",
-                            "observation.camera.",
-                        )
-                    )
-                    or key in {"observations.video", "observation.video", "video"}
-                ) and value.shape:
+                if value.shape and (key.startswith(CAMERA_PREFIXES) or key in PACKED_VIDEO_KEYS):
                     image_lengths.append(int(value.shape[0]))
+                elif value.shape and key.startswith(SINGULAR_IMAGE_PREFIXES):
+                    singular_image_lengths.append(int(value.shape[0]))
 
             handle.visititems(collect)
             for key, value in handle.attrs.items():
@@ -386,7 +381,7 @@ class NativeHDF5Dataset(Dataset[EventSample]):
         )
         known_lengths = [
             value
-            for value in (*source_lengths, episode_length, *image_lengths)
+            for value in (*source_lengths, episode_length, *(image_lengths or singular_image_lengths))
             if value > 0
         ]
         if not known_lengths:
@@ -648,7 +643,7 @@ class NativeHDF5Dataset(Dataset[EventSample]):
     ) -> EventSample:
         episode_id = str(self.episodes[episode_index].get("episode_index", episode_index))
         session_id = str(self.episodes[episode_index].get("session_id", episode_id))
-        return _build_sample(
+        sample = _build_sample(
             arrays,
             episode_id=episode_id,
             session_id=session_id,
@@ -669,3 +664,6 @@ class NativeHDF5Dataset(Dataset[EventSample]):
             ctx_head_only=self.ctx_head_only,
             wo_norm=self.wo_norm,
         )
+        if self.vlm_window_history is not None:
+            return with_window(sample, arrays, self.vlm_window_history, self.vlm_head_camera_key)
+        return sample

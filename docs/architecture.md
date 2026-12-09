@@ -94,7 +94,7 @@ The default Auto path uses Qwen3-VL final-layer states for multimodal
 perception and autoregressively generated planning tokens. The two sequences
 share one projector into the WAM cross-attention width.
 
-With `VLM_TOKEN_MODE=qformer`, selected perception features are compressed by
+In per-frame mode with `VLM_TOKEN_MODE=qformer`, selected perception features are compressed by
 QFormer before projection. Autoregressive planning-token states remain in the
 Qwen hidden width and join the compressed perception sequence before the shared
 WAM projector.

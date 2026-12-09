@@ -20,6 +20,7 @@ from worldscape_policy.checkpoint import (
 from worldscape_policy.checkpoint.adapter_rows import (
     select_pretrained_adapter_row,
 )
+from worldscape_policy.checkpoint.loader import checkpoint_vlm_parameters
 from worldscape_policy.memory.event import EventMemoryFusion
 from worldscape_policy.memory.visual.normalization import VisualInputRange
 from worldscape_policy.model_config import GenerationConfig, ModelConfig
@@ -89,6 +90,7 @@ def build_wan22_policy_from_checkpoint(
     image_encoder_pretrained_path: str | None = None,
     vae_pretrained_path: str | None = None,
     vlm_pretrained_path: str | None = None,
+    vlm_lora_path: str | None = None,
     vlm_cot_prompt: str | None = None,
     vlm_token_dim: int | None = None,
     vlm_context_dim: int | None = None,
@@ -156,6 +158,21 @@ def build_wan22_policy_from_checkpoint(
             "Native checkpoint loading requires a complete native bundle with "
             "checkpoint_manifest.json or an explicit model_config"
         )
+    if mode is InteractionMode.AUTO:
+        backbone = _required_mapping(raw, "backbone_cfg")
+        if supplied_model_config and initialization != "components":
+            # An explicit Auto recipe must still match the checkpoint's adapter topology.
+            saved_vlm = checkpoint_vlm_parameters(directory)
+            if saved_vlm is not None and saved_vlm.get("lora_config") is not None:
+                backbone["lora_config"] = saved_vlm["lora_config"]
+        if vlm_lora_path and backbone.get("lora_config") is not None:
+            raise ValueError(
+                "The WAM already defines a VLM LoRA adapter. Unset VLM_LORA_PATH "
+                "(model.vlm_lora_path) to use it, or select a WAM without an adapter "
+                "to load external LoRA weights."
+            )
+    elif vlm_lora_path:
+        raise ValueError("VLM LoRA requires an Auto model with a Qwen planning encoder")
     if vlm_token_dim is not None:
         if int(vlm_token_dim) <= 0:
             raise ValueError("vlm_token_dim must be positive")
@@ -236,7 +253,6 @@ def build_wan22_policy_from_checkpoint(
     _validate_block_geometry(action, core)
 
     if mode is InteractionMode.AUTO:
-        backbone = _required_mapping(raw, "backbone_cfg")
         vlm_overrides: dict[str, Any] = {}
         if vlm_pretrained_path is not None:
             vlm_overrides["vlm_base"] = vlm_pretrained_path
@@ -336,11 +352,40 @@ def build_wan22_policy_from_checkpoint(
             allow_stage2_missing=initialization == "checkpoint_overlay",
             pretrained_action_adapter_index=pretrained_action_adapter_index,
         )
+    if vlm_lora_path:
+        # Old WAM weights have plain Qwen keys and must load before injection.
+        _attach_vlm_lora(vlm, vlm_lora_path, raw_loaded, checkpoint_loaded)
     report = _initialization_report(policy, raw_loaded, checkpoint_loaded)
     policy.initialization_report = report.as_dict()
     LOGGER.info("WSP initialization sources: %s", json.dumps(report.as_dict()))
     policy.train(training).requires_grad_(training)
+    if training and mode is InteractionMode.AUTO:
+        vlm.vlm.requires_grad_(False)
     return policy.to(device)
+
+
+def _attach_vlm_lora(
+    encoder: nn.Module, path: str, raw_loaded: set[str], checkpoint_loaded: set[str]
+) -> None:
+    """Carry the initialization provenance across PEFT's module renaming."""
+    prefix = "condition_router.auto.vlm.vlm.model."
+    source_by_tensor: dict[int, set[str] | None] = {}
+    for name, tensor in encoder.vlm.model.state_dict(keep_vars=True).items():
+        key = prefix + name
+        if key in checkpoint_loaded:
+            checkpoint_loaded.remove(key)
+            source_by_tensor[id(tensor)] = checkpoint_loaded
+        if key in raw_loaded:
+            raw_loaded.remove(key)
+            if source_by_tensor.get(id(tensor)) is None:
+                source_by_tensor[id(tensor)] = raw_loaded
+        source_by_tensor.setdefault(id(tensor), None)
+
+    encoder.attach_lora(path=path)
+    for name, tensor in encoder.vlm.model.state_dict(keep_vars=True).items():
+        source = source_by_tensor.get(id(tensor), raw_loaded)
+        if source is not None:
+            source.add(prefix + name)
 
 
 def _load_raw_components(

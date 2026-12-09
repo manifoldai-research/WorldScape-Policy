@@ -32,6 +32,7 @@ from worldscape_policy.data.adapters.robotwin import (
     discover_lerobot_roots,
     load_episode_map,
 )
+from worldscape_policy.data.vlm_window import head_key, with_window
 
 
 class NativeLeRobotDataset(Dataset[EventSample]):
@@ -46,6 +47,8 @@ class NativeLeRobotDataset(Dataset[EventSample]):
         action_horizon: int = 24,
         max_event_chunks: int = 16,
         history_num_frames: int = 8,
+        vlm_window_history: int | None = None,
+        vlm_head_camera_key: str | None = None,
         history_stride: int = 24,
         history_window: int | None = None,
         temporal_packing: bool = False,
@@ -129,6 +132,8 @@ class NativeLeRobotDataset(Dataset[EventSample]):
         self.action_horizon = action_horizon
         self.max_event_chunks = max_event_chunks
         self.history_sampler = HistorySampler(history_num_frames, history_stride)
+        self.vlm_window_history = vlm_window_history
+        self.vlm_head_camera_key = vlm_head_camera_key
         self.history_window = history_window
         self.temporal_packing = temporal_packing
         self.temporal_anchor_index = temporal_anchor_index
@@ -371,6 +376,11 @@ class NativeLeRobotDataset(Dataset[EventSample]):
         episode = self.episodes[episode_index]
         info = self.infos[episode_index]
         episode_root = self.episode_roots[episode_index]
+        raw_head_key = None
+        if self.vlm_window_history is not None:
+            raw_head_key = head_key(
+                arrays.keys() | info.get("features", {}).keys(), self.vlm_head_camera_key
+            )
         for name, feature in info.get("features", {}).items():
             if name in arrays or feature.get("dtype") not in {"video", "image"}:
                 continue
@@ -390,7 +400,10 @@ class NativeLeRobotDataset(Dataset[EventSample]):
             video_path = episode_root / relative
             if not video_path.is_file():
                 raise FileNotFoundError(f"LeRobot video does not exist: {relative}")
-            arrays[str(name)] = self._resize_cached_video(_read_video(video_path))
+            frames = _read_video(video_path)
+            if name == raw_head_key:
+                arrays["vlm_raw_head"] = frames
+            arrays[str(name)] = self._resize_cached_video(frames)
         return arrays
 
     def _episode_arrays(self, episode_index: int) -> dict[str, np.ndarray]:
@@ -440,6 +453,8 @@ class NativeLeRobotDataset(Dataset[EventSample]):
             wo_norm=self.wo_norm,
             use_native_history_sampler=True,
         )
+        if self.vlm_window_history is not None:
+            sample = with_window(sample, arrays, self.vlm_window_history, self.vlm_head_camera_key)
         return replace(
             sample,
             provenance={

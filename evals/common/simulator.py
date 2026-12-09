@@ -10,6 +10,12 @@ import torch
 
 from evals.common.protocols import ActionAdapter, ObservationAdapter
 from evals.common.suite import EvaluationTask
+from evals.common.vlm_window import (
+    HeadFrameHistory,
+    JointWindowInputs,
+    attach_window,
+    prepare_wam_inputs,
+)
 from worldscape_policy.types import (
     InteractionMode,
     ObservationBatch,
@@ -59,6 +65,8 @@ class ObservationMapping:
 class SimulatorAdapter:
     """Reusable schema mapping for dictionary-like simulator observations."""
 
+    _window_camera_aliases: dict[str, str] = {}
+
     def __init__(
         self,
         mapping: ObservationMapping,
@@ -67,6 +75,7 @@ class SimulatorAdapter:
         image_size: tuple[int, int] | None = None,
         image_resize_interpolation: str = "linear",
         preserve_camera_resolution: bool = False,
+        joint_window: JointWindowInputs | None = None,
         head_video_transform: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> None:
         if not mapping.camera_keys:
@@ -81,6 +90,16 @@ class SimulatorAdapter:
             raise ValueError(
                 "image_resize_interpolation must be 'linear' or 'area'"
             )
+        self._joint_window = joint_window
+        self._joint_history = (
+            HeadFrameHistory(joint_window.history) if joint_window is not None else None
+        )
+        self._window_camera_key = mapping.head_camera_key or mapping.camera_keys[0]
+        if joint_window is not None and mapping.head_camera_key is None:
+            key = joint_window.simulator_camera_key(mapping.camera_keys[0])
+            self._window_camera_key = (
+                key if key in mapping.camera_keys else self._window_camera_aliases.get(key, key)
+            )
         self.mapping = mapping
         self._action_transform = action_transform
         self._image_resize_interpolation = image_resize_interpolation
@@ -91,6 +110,10 @@ class SimulatorAdapter:
             if image_size is None
             else (int(image_size[0]), int(image_size[1]))
         )
+
+    def reset_vlm_window(self) -> None:
+        if self._joint_history is not None:
+            self._joint_history.reset()
 
     def observation(
         self,
@@ -120,6 +143,20 @@ class SimulatorAdapter:
 
         head_key = self.mapping.head_camera_key or self.mapping.camera_keys[0]
         head = _camera_video(_lookup(observation, head_key), key=head_key)
+        if self._joint_history is not None:
+            window_key = self._window_camera_key
+            video = head
+            if window_key != head_key:
+                try:
+                    raw = _lookup(observation, window_key)
+                except KeyError as exc:
+                    raise KeyError(
+                        f"VLM camera {window_key!r} is missing. Set "
+                        "backend_config.adapter.head_camera_key to a live camera "
+                        f"such as {self.mapping.camera_keys}."
+                    ) from exc
+                video = _camera_video(raw, key=window_key)
+            self._joint_history.append(video[-1])
         if self._head_video_transform is None:
             head = _resize_camera_video(
                 head,
@@ -138,25 +175,22 @@ class SimulatorAdapter:
         if not state_values:
             raise ValueError("Simulator observation did not contain any state values")
 
+        images, head_view, state = prepare_wam_inputs(
+            torch.from_numpy(image_array).permute(0, 1, 4, 2, 3).unsqueeze(0),
+            current_head.unsqueeze(0),
+            torch.from_numpy(np.concatenate(state_values)).view(1, 1, -1),
+            self._joint_window,
+        )
         batch = ObservationBatch(
-            images=torch.from_numpy(image_array)
-            .permute(0, 1, 4, 2, 3)
-            .unsqueeze(0)
-            .float()
-            .div(255.0)
-            .to(device),
-            head_view=current_head
-            .unsqueeze(0)
-            .float()
-            .div(255.0)
-            .to(device),
-            proprioception=torch.from_numpy(np.concatenate(state_values))
-            .view(1, 1, -1)
-            .to(device),
+            images=images.to(device),
+            head_view=head_view.to(device),
+            proprioception=state.to(device),
             embodiment_id=torch.tensor(
                 [self.mapping.embodiment_id], dtype=torch.long, device=device
             ),
         )
+        if self._joint_history is not None:
+            attach_window(batch, self._joint_history.window())
         batch.validate()
         self._last_head_video = head_tensor.float().div(255.0)
         return batch

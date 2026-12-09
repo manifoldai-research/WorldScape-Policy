@@ -20,6 +20,54 @@ def test_cot_prompt_does_not_duplicate_terminal_punctuation():
     )
 
 
+def test_joint_window_cfg_encodes_only_explicit_negative_prompts(monkeypatch):
+    from worldscape_policy.conditioning.auto_conditioner import AutoConditioner
+    from worldscape_policy.conditioning.vlm import joint_window
+    from worldscape_policy.memory.event.memory import EventMemoryFusion
+    from worldscape_policy.types import ObservationBatch, PromptBatch
+
+    calls = []
+
+    def encode(template, model, images, text):
+        calls.append((text, [im.getpixel((0, 0))[0] for im in images]))
+        return torch.full((201 + 16 * (len(images) - 1), 4), float(len(text))), None
+
+    monkeypatch.setattr(joint_window, "encode_window", encode)
+    encoder = object.__new__(QwenPlanningEncoder)
+    torch.nn.Module.__init__(encoder)
+    encoder.vlm_input_mode = "joint_window"
+    encoder.vlm_max_history_frames = 8
+    encoder.window_template = object()
+    encoder.vlm = SimpleNamespace(model=None)
+    conditioner = AutoConditioner(
+        vlm=encoder, token_pooler=torch.nn.Identity(), projector=torch.nn.Identity(),
+        event_memory=EventMemoryFusion(4),
+    )
+    frames = torch.arange(4, dtype=torch.uint8).view(2, 2, 1, 1, 1).expand(-1, -1, 3, 2, 2)
+    mask = torch.tensor([[False, True], [True, True]])
+    obs = ObservationBatch(
+        images=frames[:, :, None], head_view=frames,
+        proprioception=torch.zeros(2, 1, 2), embodiment_id=torch.zeros(2, dtype=torch.long),
+        vlm_window=frames, vlm_window_mask=mask,
+    )
+
+    def condition(negatives):
+        return conditioner(
+            observation=obs, event_memory=None, training=False,
+            prompts=PromptBatch(vlm_planning_text=["pick", "place"], negative_vlm_text=negatives),
+        )
+
+    default = condition(None)
+    blank = condition(["", " "])
+    assert calls == [("pick", [1]), ("place", [2, 3])] * 2
+    assert torch.equal(default.negative_cross_attention_tokens, blank.negative_cross_attention_tokens)
+    explicit = condition(["", "avoid the cup"])
+    assert calls[4:] == [("pick", [1]), ("place", [2, 3]), ("avoid the cup", [2, 3])]
+    assert torch.equal(explicit.cross_attention_tokens, default.cross_attention_tokens)
+    assert torch.equal(explicit.negative_cross_attention_tokens[0], default.negative_cross_attention_tokens[0])
+    assert torch.all(explicit.negative_cross_attention_tokens[1, :200] == len("avoid the cup"))
+
+
 class _FakeTokenizer:
     def __init__(self):
         self.encoded = []
@@ -44,26 +92,8 @@ class _FakeVLM(torch.nn.Module):
         return SimpleNamespace(
             sequences=torch.tensor([[10, 11, 12, 13]]),
             hidden_states=self.hidden_states,
-            scores=self.scores,
+            scores=self.scores if kwargs["output_scores"] else None,
         )
-
-
-class _TrainableFakeVLM(_FakeVLM):
-    def __init__(self, hidden_states, scores):
-        super().__init__(hidden_states, scores)
-        self.logit_scale = torch.nn.Parameter(torch.tensor(1.0))
-
-    def forward(self, input_ids, **kwargs):
-        del kwargs
-        batch, sequence_length = input_ids.shape
-        hidden_dim = self.hidden_states[0][-1].shape[-1]
-        logits = self.logit_scale * torch.ones(
-            batch, sequence_length, 5, device=input_ids.device
-        )
-        hidden = self.logit_scale * torch.ones(
-            batch, sequence_length, hidden_dim, device=input_ids.device
-        )
-        return SimpleNamespace(logits=logits, hidden_states=(hidden,))
 
 
 def test_shared_prefill_collects_exact_generated_token_states_without_replay():
@@ -79,29 +109,21 @@ def test_shared_prefill_collects_exact_generated_token_states_without_replay():
         (torch.zeros_like(y1_hidden), y1_hidden),
         (torch.zeros_like(y2_hidden), y2_hidden),
     )
-    scores = (
-        torch.full((batch_size, 5), 31.0),
-        torch.full((batch_size, 5), 32.0),
-        torch.full((batch_size, 5), 33.0),
-    )
-
     backbone = object.__new__(QwenPlanningEncoder)
     torch.nn.Module.__init__(backbone)
     backbone.planning_num_tokens = num_planning_tokens
     backbone.vlm_token_mode = "last"
-    backbone.vlm = _FakeVLM(hidden_states=hidden_states, scores=scores)
+    backbone.vlm = _FakeVLM(hidden_states=hidden_states, scores=None)
 
-    perception, planning, logits, labels = backbone._generate_planning_features(
+    perception, planning, scores = backbone._generate_planning_features(
         vlm_inputs={"input_ids": torch.tensor([[1, 2]])},
-        planning_labels_text=["plan"],
         device=torch.device("cpu"),
     )
 
     torch.testing.assert_close(perception, prefill_last)
     torch.testing.assert_close(planning, torch.cat((y1_hidden, y2_hidden), dim=1))
-    torch.testing.assert_close(logits[:, 0], scores[0])
-    torch.testing.assert_close(logits[:, 1], scores[1])
-    assert labels.tolist() == [[7, 8]]
+    assert scores is None
+    assert backbone.vlm.generate_kwargs["output_scores"] is False
 
     assert backbone.vlm.generate_kwargs["max_new_tokens"] == num_planning_tokens + 1
     assert backbone.vlm.generate_kwargs["min_new_tokens"] == num_planning_tokens + 1
@@ -109,69 +131,7 @@ def test_shared_prefill_collects_exact_generated_token_states_without_replay():
     assert backbone.vlm.generate_kwargs["output_hidden_states"] is True
 
 
-def test_planning_supervision_teacher_forces_ground_truth_tokens():
-    batch_size = 1
-    hidden_dim = 3
-    num_planning_tokens = 2
-    hidden_states = (
-        (torch.zeros(batch_size, 2, hidden_dim),),
-        (torch.zeros(batch_size, 1, hidden_dim),),
-        (torch.zeros(batch_size, 1, hidden_dim),),
-    )
-    backbone = object.__new__(QwenPlanningEncoder)
-    torch.nn.Module.__init__(backbone)
-    backbone.planning_num_tokens = num_planning_tokens
-    backbone.vlm_token_mode = "last"
-    backbone.vlm = _TrainableFakeVLM(
-        hidden_states=hidden_states,
-        scores=(torch.zeros(batch_size, 5),) * 3,
-    )
-
-    perception, planning, logits, labels = backbone._generate_planning_features(
-        vlm_inputs={
-            "input_ids": torch.tensor([[1, 2]]),
-            "attention_mask": torch.ones(1, 2, dtype=torch.long),
-        },
-        planning_labels_text=["plan"],
-        device=torch.device("cpu"),
-        planning_supervision=True,
-    )
-
-    assert logits is not None
-    assert logits.requires_grad
-    assert backbone.vlm.generate_kwargs is None
-    assert labels.tolist() == [[7, 8]]
-    assert perception.shape == (1, 2, hidden_dim)
-    assert planning.shape == (1, num_planning_tokens, hidden_dim)
-    logits.sum().backward()
-    assert backbone.vlm.logit_scale.grad is not None
-
-
-def test_planning_supervision_rejects_frozen_vlm():
-    hidden_states = (
-        (torch.zeros(1, 2, 3),),
-        (torch.zeros(1, 1, 3),),
-    )
-    backbone = object.__new__(QwenPlanningEncoder)
-    torch.nn.Module.__init__(backbone)
-    backbone.planning_num_tokens = 1
-    backbone.vlm_token_mode = "last"
-    backbone.vlm = _TrainableFakeVLM(
-        hidden_states=hidden_states,
-        scores=(torch.zeros(1, 5),) * 2,
-    )
-    backbone.vlm.requires_grad_(False)
-
-    with pytest.raises(ValueError, match="requires an unfrozen VLM"):
-        backbone._generate_planning_features(
-            vlm_inputs={"input_ids": torch.tensor([[1, 2]])},
-            planning_labels_text=["plan"],
-            device=torch.device("cpu"),
-            planning_supervision=True,
-        )
-
-
-def test_mixed_optional_planning_labels_use_ignore_index():
+def test_backbone_forward_preserves_optional_scores_and_labels(monkeypatch):
     batch_size = 2
     hidden_dim = 3
     hidden_states = (
@@ -179,22 +139,23 @@ def test_mixed_optional_planning_labels_use_ignore_index():
         (torch.zeros(batch_size, 1, hidden_dim),),
         (torch.zeros(batch_size, 1, hidden_dim),),
     )
-    backbone = object.__new__(QwenPlanningEncoder)
-    torch.nn.Module.__init__(backbone)
-    backbone.planning_num_tokens = 2
-    backbone.vlm_token_mode = "last"
-    backbone.vlm = _FakeVLM(
-        hidden_states=hidden_states,
-        scores=(torch.zeros(batch_size, 5),) * 3,
+    scores = tuple(torch.full((batch_size, 5), i) for i in range(3))
+    vlm = _FakeVLM(hidden_states=hidden_states, scores=scores)
+    monkeypatch.setattr(
+        "worldscape_policy.conditioning.vlm.qwen3vl.Qwen3VLInterface",
+        lambda **kwargs: vlm,
     )
+    backbone = QwenPlanningEncoder(planning_num_tokens=2)
+    monkeypatch.setattr(backbone, "_extract_text_embedding", lambda *args, **kwargs: None)
+    inputs = torch.tensor([[1, 2], [3, 4]])
+    output = backbone({
+        "state": inputs,
+        "vlm_inputs": {"input_ids": inputs},
+        "vlm_planning_label_text": [None, "plan"],
+    })
 
-    _, _, _, labels = backbone._generate_planning_features(
-        vlm_inputs={"input_ids": torch.tensor([[1, 2], [3, 4]])},
-        planning_labels_text=[None, "plan"],
-        device=torch.device("cpu"),
-    )
-
-    assert labels.tolist() == [[-100, -100], [7, 8]]
+    assert output["planning_labels"].tolist() == [[-100, -100], [7, 8]]
+    torch.testing.assert_close(output["vlm_planning_logits"], torch.stack(scores[:2], dim=1).float())
     assert backbone.vlm.processor.tokenizer.encoded == ["plan"]
 
 
@@ -229,7 +190,7 @@ def test_explicit_image_ranges_convert_to_expected_uint8_values():
         backbone._to_pil_images(zero_one, input_range="uint8")
 
 
-def test_task_embedding_uses_raw_high_level_without_cot_prompt():
+def test_task_embedding_uses_raw_high_level_without_cot_prompt(monkeypatch):
     calls: list[tuple[list[str], bool]] = []
 
     class _PromptTrackingVLM(torch.nn.Module):
@@ -287,4 +248,3 @@ def test_task_embedding_uses_raw_high_level_without_cot_prompt():
 
     assert (["fold shirt"], True) in calls
     assert (["fold shirt"], False) in calls
-

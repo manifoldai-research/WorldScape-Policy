@@ -1,4 +1,5 @@
 import json
+from collections import deque
 from types import SimpleNamespace
 
 import numpy as np
@@ -896,3 +897,38 @@ def test_embodiment_resolution_is_checkpoint_owned_and_fail_closed():
     assert resolve_embodiment_id({"lerobot_eef": 33}, "lerobot_eef") == 33
     with pytest.raises(KeyError):
         resolve_embodiment_id({}, "agilex")
+
+
+@pytest.mark.parametrize("queue_type", [list, deque])
+@pytest.mark.parametrize("camera,offset", [(None, 0), ("observation.images.cam_left_wrist", 30)])
+def test_live_joint_window_keeps_queued_raw_camera_frames(queue_type, camera, offset, monkeypatch):
+    from evals.agilex import server
+
+    queue = queue_type()
+    transport = SimpleNamespace(model_input_queue=queue, updateModelInfo=lambda *_: None)
+    monkeypatch.setattr(server, "http_protocol", SimpleNamespace(Server=lambda **_: transport))
+    robot = server.NativeManifoldRobot(vlm_head_camera_key=camera)
+
+    def send_packet(index):
+        pixels = np.full((6, 8, 3), index, dtype=np.uint8)
+        # Repeated history inside one transport packet must not advance time.
+        packet = {"img_front": [pixels, pixels], "img_left": [pixels + 30], "img_right": [pixels],
+                  "timestamp": index, "left_arm_joint_state": [[0]], "right_arm_joint_state": [[0]]}
+        queue.append(packet)
+
+    def read():
+        return robot.try_read_observation(action_mode="joint", vlm_window_history=1)
+
+    assert read() is None
+    send_packet(0)
+    assert read().vlm_window.shape == (1, 6, 8, 3)
+    assert read() is None
+    for index in range(1, 28):
+        send_packet(index)
+    value = read()
+    assert value.vlm_window[:, 0, 0, 0].tolist() == [2 + offset, 27 + offset]
+    assert value.high.shape == (1, 160, 320, 3)
+    send_packet(6)
+    robot.reset_episode()
+    send_packet(9)
+    assert read().vlm_window[:, 0, 0, 0].tolist() == [9 + offset]

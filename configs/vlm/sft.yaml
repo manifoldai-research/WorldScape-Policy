@@ -1,0 +1,34 @@
+# Standalone Qwen3-VL supervised fine-tuning on ms-swift messages + images.
+training:
+  train_vlm_only: true
+vlm:
+  model: ${oc.env:VLM_MODEL,null}
+  dataset: ${oc.env:VLM_DATASET,null}
+  output_dir: ${oc.env:VLM_OUTPUT_DIR,null}
+  adapter: null
+  args:
+    model_type: qwen3_vl
+    lora_rank: 64
+    lora_alpha: 128
+    lora_dropout: 0.05
+    target_regex: '.*language_model.*\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)$'
+    freeze_vit: true
+    freeze_aligner: true
+    torch_dtype: bfloat16
+    attn_impl: sdpa
+    gradient_checkpointing: true
+    per_device_train_batch_size: 1
+    gradient_accumulation_steps: 1
+    num_train_epochs: 5
+    learning_rate: 5.0e-5
+    lr_scheduler_type: cosine
+    warmup_ratio: 0.03
+    max_length: 1024
+    truncation_strategy: delete
+    split_dataset_ratio: 0
+    eval_strategy: "no"
+    lazy_tokenize: true
+    strict: true
+    save_steps: 500
+    save_only_model: false
+    report_to: []

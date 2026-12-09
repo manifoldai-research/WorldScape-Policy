@@ -29,6 +29,8 @@ EVALUATION:
   observation_interval: ${oc.decode:${oc.env:ROBOTWIN_OBSERVATION_INTERVAL,null}}
   vlm_history_num_frames: ${oc.decode:${oc.env:ROBOTWIN_VLM_HISTORY_NUM_FRAMES,4}}
   vlm_history_stride: ${oc.decode:${oc.env:ROBOTWIN_VLM_HISTORY_STRIDE,null}}
+  vlm_head_camera_key: ${oc.decode:${oc.env:VLM_HEAD_CAMERA_KEY,null}}
+  vlm_pretrained_path: ${oc.decode:${oc.env:Qwen_CKPT_DIR,null}}
   diffusion_view_layout: ${oc.decode:${oc.env:ROBOTWIN_DIFFUSION_VIEW_LAYOUT,null}}
   # Optional {mode: raw} or {mode: resize, height: 160, width: 320} override.
   vlm_preprocessing: ${oc.decode:${oc.env:ROBOTWIN_VLM_PREPROCESSING,null}}

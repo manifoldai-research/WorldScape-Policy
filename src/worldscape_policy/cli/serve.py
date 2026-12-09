@@ -38,11 +38,16 @@ class ObservationRequest:
     head_view: Any
     proprioception: Any
     embodiment_id: Any
+    vlm_window: Any | None = None
+    vlm_window_mask: Any | None = None
 
     @classmethod
     def parse(cls, value: Any) -> ObservationRequest:
         data = _mapping(value, "observation")
-        return cls(**{name: _required(data, name) for name in cls.__annotations__})
+        return cls(
+            **{name: _required(data, name) for name in ("images", "head_view", "proprioception", "embodiment_id")},
+            vlm_window=data.get("vlm_window"), vlm_window_mask=data.get("vlm_window_mask"),
+        )
 
 
 @dataclass(frozen=True)
@@ -279,6 +284,23 @@ class NativePolicyHandler:
                 device=self.device,
             ),
         )
+        if request.vlm_window is not None:
+            frames = torch.as_tensor(request.vlm_window, device=self.device)
+            if (
+                frames.is_floating_point()
+                or frames.dtype == torch.bool
+                or frames.min() < 0
+                or frames.max() > 255
+            ):
+                raise ValueError("vlm_window must contain raw uint8 RGB values")
+            observation.vlm_window = frames.to(torch.uint8)
+            observation.vlm_window_mask = (
+                torch.ones(frames.shape[:2], device=self.device, dtype=torch.bool)
+                if request.vlm_window_mask is None
+                else torch.as_tensor(request.vlm_window_mask, device=self.device)
+            )
+        elif request.vlm_window_mask is not None:
+            raise ValueError("vlm_window_mask requires vlm_window")
         observation.validate()
         return observation
 

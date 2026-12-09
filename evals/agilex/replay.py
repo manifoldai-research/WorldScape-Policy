@@ -9,6 +9,9 @@ from typing import Any
 
 import numpy as np
 
+from worldscape_policy.data.vlm_window import head_key, window_indices
+
+from evals.agilex.robot import AgileXRobotObservation
 from evals.agilex.observation_adapter import (
     quaternion_pose_to_rot6d,
     resize_image,
@@ -163,6 +166,8 @@ class NativeHDF5Robot:
         path: str | Path,
         *,
         video_columns: str | None = None,
+        vlm_window_history: int | None = None,
+        vlm_head_camera_key: str | None = None,
     ) -> None:
         self.path = Path(path)
         if not self.path.exists():
@@ -186,32 +191,50 @@ class NativeHDF5Robot:
             raise KeyError(
                 f"HDF5 is missing camera columns {missing}; available={sorted(dataframe.columns)}"
             )
-        if "is_exec" in dataframe.columns:
-            is_exec = dataframe["is_exec"].astype(bool).to_numpy()
-        elif "meta.is_exec" in dataframe.columns:
-            is_exec = dataframe["meta.is_exec"].astype(bool).to_numpy()
-        else:
-            is_exec = np.ones(len(dataframe), dtype=bool)
-        self.context = dataframe.loc[~is_exec].reset_index(drop=True)
-        self.execution = dataframe.loc[is_exec].reset_index(drop=True)
-        if self.execution.empty:
+        self.vlm_window_history = vlm_window_history
+        self._vlm_camera_key = vlm_head_camera_key
+        self._dataframe = dataframe
+        mask_key = next((key for key in ("is_exec", "meta.is_exec") if key in dataframe), None)
+        self._legacy_mask = (
+            dataframe[mask_key].astype(bool).to_numpy()
+            if mask_key is not None else np.ones(len(dataframe), dtype=bool)
+        )
+        self._window_mask = self._legacy_mask
+        if mask_key == "is_exec" and "meta.is_exec" in dataframe:
+            training_mask = dataframe["meta.is_exec"].astype(bool).to_numpy()
+            if not np.array_equal(training_mask, self._legacy_mask):
+                self._window_mask = training_mask
+        self._columns = columns
+        self._raw_cameras = tuple([_decode_frame(frame) for frame in dataframe[key]] for key in columns)
+        self._active_mask = None
+        self.reset_episode()
+
+    def _select_execution_rows(self, history: int | None) -> None:
+        # The first read may opt into a joint window. Keep images, state and
+        # window on the same timeline for the remainder of this episode.
+        mask = self._legacy_mask if history is None else self._window_mask
+        if mask is self._active_mask:
+            return
+        if self.cursor:
+            raise ValueError("Reset the episode before switching between conflicting HDF5 execution masks")
+        execution_rows = np.flatnonzero(mask)
+        if not len(execution_rows):
             raise ValueError(f"HDF5 has no execution rows: {self.path}")
-        self.videos = tuple(
-            [_decode_frame(value) for value in self.execution[column].tolist()]
-            for column in columns
-        )
+        self._source_rows = execution_rows
+        self.execution = self._dataframe.loc[mask].reset_index(drop=True)
+        self.context = self._dataframe.loc[~mask].reset_index(drop=True)
+        self.videos = tuple([frames[i] for i in execution_rows] for frames in self._raw_cameras)
+        self._videos_by_column = dict(zip(self._columns, self.videos, strict=True))
+        context_rows = np.flatnonzero(~mask)
         self.context_videos = (
-            tuple(
-                [_decode_frame(value) for value in self.context[column].tolist()]
-                for column in columns
-            )
-            if not self.context.empty
-            else None
+            tuple([frames[i] for i in context_rows] for frames in self._raw_cameras)
+            if len(context_rows) else None
         )
-        self.cursor = 0
+        self._active_mask = mask
 
     def reset_episode(self) -> None:
         self.cursor = 0
+        self._select_execution_rows(self.vlm_window_history)
 
     def default_max_steps(self, rollout_steps: int) -> int:
         return max(1, (len(self.execution) - 1) // max(1, int(rollout_steps)))
@@ -227,7 +250,12 @@ class NativeHDF5Robot:
         use_history: bool = False,
         num_history_frames: int = 4,
         action_mode: str = "eef",
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, np.ndarray], int]:
+        vlm_window_history: int | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, np.ndarray], int] | AgileXRobotObservation:
+        if vlm_window_history is None:
+            vlm_window_history = self.vlm_window_history
+        if vlm_window_history is not None:
+            self._select_execution_rows(vlm_window_history)
         index = min(self.cursor, len(self.execution) - 1)
         self.cursor += 1
         if use_history:
@@ -243,6 +271,23 @@ class NativeHDF5Robot:
         )
         row = self.execution.iloc[index]
         state = _joint_state(row) if action_mode == "joint" else _eef6d_state(row)
+        if vlm_window_history is not None:
+            anchor = int(self._source_rows[index])
+            targets = np.asarray(window_indices(anchor, vlm_window_history))
+            rows = self._source_rows.searchsorted(targets)
+            rows = rows[self._source_rows[rows] == targets]
+            if self._vlm_camera_key is None:
+                self._vlm_camera_key = head_key(self.execution.columns)
+            column = self._vlm_camera_key
+            if column not in self._videos_by_column:
+                if column not in self.execution:
+                    raise ValueError(f"VLM camera {column!r} is missing from HDF5 episode {self.path}")
+                self._videos_by_column[column] = [
+                    _decode_frame(value[0] if np.ndim(value) == 4 else value)
+                    for value in self.execution[column]
+                ]
+            window = np.stack([self._videos_by_column[column][row] for row in rows])
+            return AgileXRobotObservation(*cameras, state, index, vlm_window=window)
         return cameras[0], cameras[1], cameras[2], state, index
 
     def send_end_pose_action(self, *_args: Any, **_kwargs: Any) -> None:

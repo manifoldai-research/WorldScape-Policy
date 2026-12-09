@@ -48,6 +48,7 @@ max_steps: ${oc.decode:${oc.env:WSP_MAX_STEPS,0}}
 backend_config:
   transport: ${oc.env:AGILEX_TRANSPORT,hdf5}
   path: ${oc.decode:${oc.env:WORLDSCAPE_HDF5_EPISODE,null}}
+  vlm_head_camera_key: ${oc.decode:${oc.env:VLM_HEAD_CAMERA_KEY,null}}
   host: ${oc.env:WSP_SERVER_HOST,0.0.0.0}
   port: ${oc.decode:${oc.env:WSP_SERVER_PORT,11451}}
   node_name: ${oc.env:WSP_NODE_NAME,WSP}

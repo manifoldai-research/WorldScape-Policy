@@ -1,5 +1,6 @@
 import sys
 from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -17,7 +18,8 @@ from evals.common.simulator import (
     SimulatorEnvironment,
 )
 from evals.common.suite import EvaluationTask
-from worldscape_policy.types import WorldActionOutput
+from evals.common.vlm_window import JointWindowInputs
+from worldscape_policy.types import InteractionMode, WorldActionOutput
 
 
 class FakeEnvironment:
@@ -59,6 +61,98 @@ def test_libero_adapter_maps_fake_environment_through_public_schemas():
     assert prompt.language_instruction == ["open the drawer"]
     assert prompt.negative_language_instruction == [""]
     assert action.shape == (2, 7)
+
+
+@pytest.mark.parametrize("saved, override, expected", [
+    ("observation.images.robot0_eye_in_hand_image", None, 8),
+    ("observation.images.wrist_image", None, 8),
+    ("observation.images.eye_in_hand_rgb", None, 8),
+    ("observations.video", None, 3),
+    ("observation.images.wrist_image", "agentview_image", 3),
+    ("observation.images.unknown", None, None),
+])
+def test_libero_joint_window_uses_checkpoint_camera_and_respects_override(saved, override, expected):
+    wrist = "robot0_eye_in_hand_image"
+    adapter = LiberoAdapter(
+        joint_window=JointWindowInputs(1, 64, "zero_one", saved),
+        head_camera_key=override,
+    )
+    inputs = {
+        "agentview_image": np.full((4, 5, 3), 3, np.uint8),
+        wrist: np.full((4, 5, 3), 8, np.uint8),
+        "robot0_joint_pos": np.zeros(7),
+        "robot0_gripper_qpos": np.zeros(2),
+    }
+    if expected is None:
+        with pytest.raises(KeyError, match="unknown.*backend_config.adapter.head_camera_key"):
+            adapter.observation(inputs)
+        return
+    observation = adapter.observation(inputs)
+    assert observation.vlm_window[0, :, 0, 0, 0].tolist() == [expected]
+    assert observation.images[0, 0, :, 0, 0, 0].tolist() == pytest.approx([3 / 255, 8 / 255])
+    assert observation.head_view[0, 0, 0, 0, 0].item() == pytest.approx(3 / 255)
+
+
+@pytest.mark.parametrize("saved, override, expected", [
+    ("observation.images.cam_left_wrist", None, 8),
+    ("observation.camera.left", None, 8),
+    ("observation.camera.right", None, 13),
+    ("observation.images.cam_left_wrist", "right_camera", 13),
+    (None, None, 3),
+    ("video", None, 3),
+    ("observation.images.unknown", None, None),
+])
+@pytest.mark.parametrize("history", [0, 1])
+def test_robotwin2_joint_window_tracks_configured_camera_between_replans(
+    tmp_path, monkeypatch, saved, override, expected, history,
+):
+    from experiments.robotwin.wsp2_policy import deploy_policy
+    from worldscape_policy.wam.flow_matching import Wan22KernelConfig
+
+    (tmp_path / "model_config.yaml").write_text(
+        "model: {shape: {action_horizon: 24}, visual_memory: {diffusion_view_layout: mosaic_T}}"
+    )
+    model = Mock()
+    model.wam._numerical_kernel.config = Wan22KernelConfig(1000, 4, 2, 24)
+    model.condition_router.auto.vlm = SimpleNamespace(
+        vlm_input_mode="joint_window", vlm_max_history_frames=history,
+        vlm_head_camera_key=saved,
+    )
+    model.sample.return_value = WorldActionOutput(action=torch.zeros(1, 24, 14))
+    monkeypatch.setattr(deploy_policy, "checkpoint_mode", lambda *a, **kw: InteractionMode.AUTO)
+    monkeypatch.setattr(deploy_policy, "load_robotwin2_checkpoint_transform", lambda path: None)
+    build = Mock(return_value=model)
+    monkeypatch.setattr(deploy_policy, "build_wan22_policy_from_checkpoint", build)
+    bridge = deploy_policy.WSP2RoboTwinPolicy({
+        "ckpt_setting": tmp_path, "mixed_precision": "no", "device": "cpu",
+        "vlm_head_camera_key": override,
+        "vlm_pretrained_path": "local-qwen",
+    })
+    assert build.call_args.kwargs["vlm_pretrained_path"] == "local-qwen"
+    env = SimpleNamespace(take_action=Mock(), get_instruction=lambda: "pick")
+    env.get_obs = Mock(side_effect=lambda: {
+        "observation": {
+            name: {"rgb": np.full((4, 5, 3), pixel + env.take_action.call_count, np.uint8)}
+            for name, pixel in (("head_camera", 3), ("left_camera", 8), ("right_camera", 13))
+        },
+        "joint_action": {"vector": np.zeros(14, dtype=np.float32)},
+    })
+    if expected is None:
+        with pytest.raises(KeyError, match="unknown.*vlm_head_camera_key"):
+            bridge.step(env, None)
+        return
+    for _ in range(3):
+        bridge.step(env, None)
+
+    inputs = [call.kwargs["observation"] for call in model.sample.call_args_list]
+    assert inputs[0].images[0, 0, :, 0, 0, 0].tolist() == pytest.approx(np.array([3, 8, 13]) / 255)
+    assert [obs.vlm_window[0, :, 0, 0, 0].tolist() for obs in inputs] == [
+        [expected], [expected + 24],
+        [expected + 23, expected + 48] if history else [expected + 48],
+    ]
+    # One initial observation, then one per action for VLM history, or just
+    # the eight WAM observations per chunk when only the current frame is used.
+    assert env.get_obs.call_count == 1 + 3 * (24 if history else 8)
 
 
 def test_robotwin2_adapter_supports_nested_fake_observations_and_history():

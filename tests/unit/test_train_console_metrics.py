@@ -17,8 +17,6 @@ def test_console_metrics_omit_routine_diagnostics_and_inactive_losses() -> None:
         "video_flow/weighted_loss": 0.2,
         "semantic_forcing/skipped": 1.0,
         "semantic_forcing/loss": 0.0,
-        "planning_ce/skipped": 1.0,
-        "planning_ce/loss": 0.0,
         "prompt_schedule/auto": 0.5,
         "prompt_schedule/progress": 0.1,
         "prompt_schedule/stage": 1.0,

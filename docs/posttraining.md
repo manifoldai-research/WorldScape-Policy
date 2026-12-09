@@ -30,6 +30,8 @@ Shared Wan2.2 defaults live in `configs/posttrain/common_wan22.yaml`, which
 recursively composes model, conditioning, memory, and WAM-owned fragments.
 Platform YAMLs contain only selector defaults, dataset constraints, loader
 differences, evaluation linkage, and platform prompt/geometry details.
+For a new task, include `common_wan22.yaml` in your post-training config and
+select `selectors.mode=auto` to use the shared multi-frame defaults.
 
 ## RoboTwin
 
@@ -53,7 +55,13 @@ bash recipes/posttrain/posttrain_robotwin2_h48.sh
 
 ## Text-instruction prompts
 
-In Auto mode, the VLM receives the high-level task instruction through
+The shared Auto post-training configuration uses a frozen Qwen model and the
+multi-frame head-camera prompt by default. It places the historical views
+first, then the current view, overall task and request for the current step.
+Install the `vlm` extra for online multi-frame encoding. See the
+[VLM setup and window format](vlm-finetuning.md).
+
+In per-frame mode, including the RoboTwin2 recipes, the VLM receives the high-level task instruction through
 `PLANNING_INSTRUCTION_TEMPLATE`. The template must contain either `{task}` or
 `{instruction}`; both placeholders are replaced with the sample's high-level
 instruction. The default format is:
@@ -80,7 +88,7 @@ Both are in the Qwen token width (`VLM_TOKEN_DIM`) and share one projector into
 the WAM condition width (`VLM_CONTEXT_DIM`). QFormer remains optional:
 
 ```bash
-VLM_TOKEN_MODE=qformer FREEZE_QFORMER=false \
+VLM_INPUT_MODE=per_frame VLM_TOKEN_MODE=qformer FREEZE_QFORMER=false \
 ./recipes/posttrain/posttrain_agilex_fold_shirt_text.sh
 ```
 
@@ -90,9 +98,9 @@ at `VLM_TOKEN_DIM` before the shared WAM projector.
 
 ## Freeze-policy ownership
 
-`freeze.config` is the only training-time ownership point for parameter
-trainability. Conditioning/model fragments describe structure and checkpoint
-paths only; model constructors do not apply their own freeze flags. A QFormer
+WAM training requires `freeze.config.vlm=true` for Qwen and keeps any loaded
+LoRA adapter frozen. To fine-tune Qwen, use the [standalone SFT recipe](vlm-finetuning.md#train-on-your-data).
+Use `freeze.config` to select which policy modules to train. A QFormer
 created with `VLM_TOKEN_MODE=qformer` inherits the parent `vlm: true` rule by
 default. Set `FREEZE_QFORMER=false` to add the more-specific trainable override.
 In `last` mode QFormer is absent and no QFormer freeze rule is generated.

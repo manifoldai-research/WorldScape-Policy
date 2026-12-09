@@ -163,7 +163,7 @@ class NativeEventTransform:
             observations = {
                 name: (
                     self.video_augmentation(value, rng=generator)
-                    if value.dtype == np.uint8 and value.ndim in {4, 5}
+                    if name != "vlm_window" and value.dtype == np.uint8 and value.ndim in {4, 5}
                     else value
                 )
                 for name, value in observations.items()

@@ -10,6 +10,16 @@ selectors:
   dataset_name: ${oc.env:NATIVE_DATASET_NAME,worldscape_lerobot_text}
 
 profiles:
+  mode:
+    auto:
+      model:
+        model_config:
+          model:
+            condition_router:
+              auto:
+                vlm:
+                  parameters:
+                    vlm_input_mode: ${oc.env:VLM_INPUT_MODE,per_frame}
   dataset_name:
     worldscape_lerobot_demo:
       _requires_:
@@ -125,10 +135,6 @@ data_loader:
     cache_video_resize_height: null
     wo_norm: false
     seed: ${oc.decode:${oc.env:SEED,62}}
-
-freeze:
-  config:
-    vlm: ${oc.decode:${oc.env:FREEZE_VLM,true}}
 
 trainer:
   t5_prompt_template: >-

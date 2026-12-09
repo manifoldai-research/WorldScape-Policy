@@ -16,6 +16,7 @@ from evals.common.evaluator import (
     EvaluationRunner,
 )
 from evals.common.suite import TaskSuite
+from evals.common.vlm_window import JointWindowInputs
 from worldscape_policy.native_builder import (
     build_wan22_policy_from_checkpoint,
     checkpoint_mode,
@@ -116,7 +117,9 @@ def main(argv: list[str] | None = None) -> int:
             config.get("validate_checkpoint_artifacts", True)
         ),
     )
-    environment, adapter = backend_components(str(backend), config)
+    environment, adapter = backend_components(
+        str(backend), config, joint_window=JointWindowInputs.from_policy(policy, mode)
+    )
     suite = TaskSuite.from_config(config)
     evaluation = EvaluationConfig(
         mode=mode,

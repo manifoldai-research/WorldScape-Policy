@@ -10,6 +10,9 @@ from torch import Tensor
 from worldscape_policy.memory.visual.normalization import VisualInputRange
 
 
+DEFAULT_MAX_HISTORY_FRAMES = 8
+
+
 @dataclass
 class AutoPlanningFeatures:
     """Outputs from one shared VLM perception/planning pass."""

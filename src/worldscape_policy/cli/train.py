@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ from hydra.utils import instantiate
 from omegaconf import DictConfig, OmegaConf
 from tqdm.auto import tqdm
 
+from worldscape_policy.checkpoint.loader import VLM_PARAMETERS_KEY, checkpoint_vlm_parameters
 from worldscape_policy.cli.config_composition import load_composed_config
 from worldscape_policy.cli.config_profiles import resolve_config_profiles
 from worldscape_policy.training.freezing import (
@@ -38,19 +40,37 @@ from worldscape_policy.training.checkpoint_resolve import (
 from worldscape_policy.training.trainer import NativeTrainer
 from worldscape_policy.types import InteractionMode
 
+_LORA_CONFIG_KEY = f"{VLM_PARAMETERS_KEY}.lora_config"
+
 _FORBIDDEN_TARGET_PARTS = (
     ".compat.",
     "WorldScapeWan22ActionHead",
 )
 
 
-def run_config(config: DictConfig) -> NativeTrainer:
-    """Build and execute a native run; legacy action heads are rejected."""
+def run_config(config: DictConfig) -> NativeTrainer | None:
+    """Run the configured policy or standalone VLM training stage."""
+
+    vlm_only = OmegaConf.select(config, "training.train_vlm_only", default=False)
+    if not isinstance(vlm_only, bool):
+        raise ValueError("training.train_vlm_only must be a boolean")
+    if vlm_only:
+        from worldscape_policy.vlm_sft.train import run_vlm_sft
+
+        run_vlm_sft(config)
+        return None
 
     _reject_compat_targets(OmegaConf.to_container(config, resolve=True))
     for required in ("model", "optimizer", "noise_kernel", "data_loader", "training"):
         if required not in config:
             raise ValueError(f"native training config is missing {required!r}")
+
+    legacy_lora = os.environ.get("TRAIN_VLM_LORA", "false").strip().lower() != "false"
+    if config.training.get("train_vlm_lora", legacy_lora) is not False:
+        raise ValueError("WAM training requires a frozen VLM. Use standalone VLM SFT to train LoRA.")
+    if "objective" in config and "vlm_sft_weight" in config.objective:
+        # Older frozen-WAM recipes contained an unused response-loss weight.
+        del config.objective["vlm_sft_weight"]
 
     distributed_options = (
         OmegaConf.to_container(config.distributed, resolve=True)
@@ -69,9 +89,9 @@ def run_config(config: DictConfig) -> NativeTrainer:
         int(OmegaConf.select(config, "data_loader.seed", default=torch.initial_seed())),
     )
     runtime = NativeTrainingRuntime(NativeDistributedConfig(**distributed_options))
-    resolve_training_checkpoint_sources(config)
+    resume_path = resolve_training_checkpoint_sources(config)
     _prepare_resume_data_loader_config(config)
-    model = instantiate(config.model)
+    model = _build_training_model(config, resume_path)
     prompt_schedule, projector_only_end = _build_prompt_schedule(config)
     if prompt_schedule is not None:
         configured_mode = getattr(model, "configured_mode", None)
@@ -91,7 +111,6 @@ def run_config(config: DictConfig) -> NativeTrainer:
         if "objective" in config
         else CompositeObjective()
     )
-    _validate_planning_vlm_trainable(model, objective)
     noise_kernel = instantiate(config.noise_kernel)
     adapter = None
     if "batch_adapter" in config:
@@ -164,7 +183,7 @@ def run_config(config: DictConfig) -> NativeTrainer:
     )
     if runtime.is_rank_zero:
         _persist_freeze_report(freeze_report.as_dict(), checkpoint_dir)
-    data_loader = instantiate(config.data_loader)
+    data_loader = _build_data_loader(config, _planning_encoder(model))
     trainer.attach_data_source(data_loader)
     resume_mode = str(training.get("resume_mode", "fast"))
     if "resume" in training and training.resume and resume_mode == "exact":
@@ -252,7 +271,7 @@ def run_config(config: DictConfig) -> NativeTrainer:
                     wandb_logger.log(wandb_metrics, step=trainer.step)
                     if trainer.step % log_every == 0:
                         progress_bar.write(_format_console_metrics(logged_metrics))
-            if save_every > 0 and trainer.step % save_every == 0:
+            if metrics["optimizer_step"] and save_every > 0 and trainer.step % save_every == 0:
                 last_checkpoint_path = trainer.save_checkpoint(
                     _checkpoint_path(
                         checkpoint_dir,
@@ -300,6 +319,72 @@ def run_config(config: DictConfig) -> NativeTrainer:
     return trainer
 
 
+def _build_data_loader(config: DictConfig, encoder: nn.Module | None):
+    loader = config.data_loader
+    if getattr(encoder, "vlm_input_mode", None) != "joint_window":
+        return instantiate(loader)
+
+    accepts_dataset_kwargs = (
+        loader.get("_target_") == "worldscape_policy.training.data.build_registered_loader"
+        or "dataset_kwargs" in loader
+    )
+    if not accepts_dataset_kwargs:
+        return instantiate(loader)
+
+    kwargs = dict(loader.get("dataset_kwargs") or {})
+    kwargs.update(vlm_window_history=encoder.vlm_max_history_frames, history_num_frames=0)
+    camera = config.training.get("vlm_head_camera_key") or getattr(encoder, "vlm_head_camera_key", None)
+    if camera is not None:
+        kwargs["vlm_head_camera_key"] = camera
+    return instantiate(loader, dataset_kwargs=kwargs)
+
+
+def _planning_encoder(model: nn.Module) -> nn.Module | None:
+    router = getattr(model, "condition_router", None)
+    return getattr(getattr(router, "auto", None), "vlm", None)
+
+
+def _build_training_model(config: DictConfig, resume_path: Path | None) -> nn.Module:
+    parameter_key = VLM_PARAMETERS_KEY
+    builder_options: dict[str, Any] = {}
+    if resume_path and OmegaConf.select(config.model, "model_config.model.mode") == "auto":
+        saved_vlm = checkpoint_vlm_parameters(resume_path)
+        if saved_vlm is not None:
+            OmegaConf.update(
+                config.model.model_config, f"{parameter_key}.vlm_input_mode",
+                saved_vlm.get("vlm_input_mode", "per_frame"),
+            )
+            for name in ("vlm_max_history_frames", "planning_num_tokens", "vlm_head_camera_key"):
+                if name in saved_vlm:
+                    OmegaConf.update(
+                        config.model.model_config, f"{parameter_key}.{name}", saved_vlm[name]
+                    )
+            adapter_config = saved_vlm.get("lora_config")
+            if adapter_config is not None:
+                OmegaConf.update(
+                    config.model.model_config, _LORA_CONFIG_KEY, adapter_config, merge=False
+                )
+                builder_options["vlm_lora_path"] = None
+    # Per-frame checkpoints predate these fields. Keep their serialized config identical.
+    parameters = OmegaConf.select(config, f"model.model_config.{parameter_key}")
+    if parameters is not None and parameters.get("vlm_input_mode", "per_frame") == "per_frame":
+        parameters.pop("vlm_input_mode", None)
+        parameters.pop("vlm_max_history_frames", None)
+        parameters.pop("vlm_head_camera_key", None)
+    elif parameters is not None:
+        camera = OmegaConf.select(config, "training.vlm_head_camera_key") or OmegaConf.select(
+            config, "data_loader.dataset_kwargs.vlm_head_camera_key"
+        )
+        if camera is not None:
+            parameters.vlm_head_camera_key = camera
+    model = instantiate(config.model, **builder_options)
+    planning_encoder = _planning_encoder(model)
+    adapter_config = getattr(planning_encoder, "lora_config", None)
+    if adapter_config is not None:
+        OmegaConf.update(config.model.model_config, _LORA_CONFIG_KEY, adapter_config, merge=False)
+    return model
+
+
 def _checkpoint_config_metadata(config: DictConfig) -> dict[str, Any]:
     """Remove launch-time checkpoint and worker choices from recipe identity."""
     metadata = OmegaConf.to_container(config, resolve=True)
@@ -309,6 +394,9 @@ def _checkpoint_config_metadata(config: DictConfig) -> dict[str, Any]:
     metadata.pop("logging", None)
     metadata_training = metadata.get("training")
     if isinstance(metadata_training, dict):
+        metadata_training.pop("train_vlm_lora", None)
+        if metadata_training.get("vlm_head_camera_key") is None:
+            metadata_training.pop("vlm_head_camera_key", None)
         metadata_training.pop("resume", None)
         metadata_training.pop("resume_mode", None)
         metadata_training.pop("run_steps", None)
@@ -322,6 +410,7 @@ def _checkpoint_config_metadata(config: DictConfig) -> dict[str, Any]:
         metadata_trainer.pop("log_prompt_text", None)
     metadata_model = metadata.get("model")
     if isinstance(metadata_model, dict):
+        metadata_model.pop("vlm_lora_path", None)
         metadata_model.pop("checkpoint_dir", None)
         metadata_model.pop("initialization", None)
         metadata_model.pop("pretrained_action_adapter_index", None)
@@ -390,28 +479,6 @@ def _hf_trainer_decay_groups(
     ]
 
 
-def _validate_planning_vlm_trainable(
-    model: Any,
-    objective: CompositeObjective,
-) -> None:
-    if objective.planning_ce_weight <= 0:
-        return
-    router = getattr(model, "condition_router", None)
-    auto_conditioner = getattr(router, "auto", None)
-    planning_vlm = getattr(auto_conditioner, "vlm", None)
-    if planning_vlm is None:
-        return
-    vlm = getattr(planning_vlm, "vlm", None)
-    if vlm is None:
-        raise ValueError(
-            "planning supervision requires an Auto planning VLM"
-        )
-    if not any(parameter.requires_grad for parameter in vlm.parameters()):
-        raise ValueError(
-            "planning supervision requires an unfrozen VLM; set freeze.vlm=false"
-        )
-
-
 def _apply_freezing(
     config: DictConfig,
     model: Any,
@@ -435,8 +502,19 @@ def _apply_freezing(
             if mode is InteractionMode.AUTO
             else ("condition_router.auto",)
         )
+    from worldscape_policy.conditioning.vlm.qwen3vl import QwenPlanningEncoder
+
+    encoder = _planning_encoder(model)
+    qwen_backbone = encoder.vlm if isinstance(encoder, QwenPlanningEncoder) else None
+    if qwen_backbone is not None and not freeze_config.vlm:
+        raise ValueError(
+            "freeze.config.vlm=false is incompatible with WAM training on a frozen Qwen backbone. "
+            "Set freeze.config.vlm=true for WAM training. To fine-tune Qwen, run standalone SFT with "
+            "wsp-train --config configs/vlm/sft.yaml vlm.args.model_type=wsp_qwen3_vl_head"
+        )
     report = native_freeze_policy(freeze_config, strict=strict).apply(
         model,
+        frozen_module=qwen_backbone,
         unused_module_paths=unused_paths,
     )
     unused_qformer = tuple(
@@ -518,14 +596,6 @@ def _console_metrics(
         keys.update(
             {
                 "semantic_forcing/weighted_loss",
-            }
-        )
-    if metrics.get("planning_ce/skipped", 1.0) == 0.0:
-        keys.update(
-            {
-                "planning_ce/loss",
-                "planning_ce/weighted_loss",
-                "planning_ce/valid_tokens",
             }
         )
     logged = {key: metrics[key] for key in sorted(keys) if key in metrics}

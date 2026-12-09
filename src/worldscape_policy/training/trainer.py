@@ -74,8 +74,14 @@ class ModelReadyTrainingBatch:
     has_real_action: Tensor | None = None
     semantic_target: Tensor | None = None
     semantic_mask: Tensor | None = None
-    planning_labels: Tensor | None = None
-    planning_labels_text: list[str | None] | None = None
+
+    @property
+    def auto_mask(self) -> Tensor:
+        if self.mode_mask is not None:
+            return self.mode_mask
+        return self.clean_action.new_full(
+            (self.clean_action.shape[0],), self.mode is InteractionMode.AUTO, dtype=torch.bool
+        )
 
     def validate(self) -> None:
         self.observation.validate()
@@ -202,7 +208,12 @@ class NativeWan22BatchAdapter:
             if value is not None and value <= 0:
                 raise ValueError(f"{name} must be positive when provided")
 
-    def __call__(self, batch: TrainingBatch) -> ModelReadyTrainingBatch:
+    def __call__(
+        self,
+        batch: TrainingBatch,
+        *,
+        check_vae_geometry: Callable[[Tensor, PromptBatch], None] | None = None,
+    ) -> ModelReadyTrainingBatch:
         batch.validate()
         self._validate_unmasked_inputs(batch)
         if self.image_key not in batch.observations:
@@ -278,11 +289,6 @@ class NativeWan22BatchAdapter:
         prompts = PromptBatch(
             vlm_planning_text=high_level_instructions,
             language_instruction=event_instructions,
-            planning_labels_text=(
-                list(batch.planning_labels_text)
-                if batch.planning_labels_text is not None
-                else event_instructions
-            ),
             goal_images=goal_images,
             goal_image_mask=batch.goal_image_mask,
             demo_videos=demo_videos,
@@ -299,6 +305,8 @@ class NativeWan22BatchAdapter:
             ),
         )
         condition_modes, condition_ids = _batch_condition_modes(batch)
+        if check_vae_geometry is not None:
+            check_vae_geometry(clean_video, prompts)
         ready = ModelReadyTrainingBatch(
             mode=batch.modes[0],
             mode_mask=batch.mode_mask,
@@ -311,6 +319,12 @@ class NativeWan22BatchAdapter:
                 embodiment_id=embodiment_id,
                 vlm_history_images=history_images,
                 vlm_history_mask=batch.history_mask,
+                vlm_window=(
+                    self._history_to_vlm_layout(batch.observations["vlm_window"])
+                    if "vlm_window" in batch.observations
+                    else None
+                ),
+                vlm_window_mask=batch.observation_masks.get("vlm_window"),
             ),
             prompts=prompts,
             clean_video=clean_video,
@@ -322,12 +336,6 @@ class NativeWan22BatchAdapter:
             has_real_action=batch.has_real_action,
             semantic_target=batch.semantic_target,
             semantic_mask=batch.semantic_mask,
-            planning_labels=batch.planning_labels,
-            planning_labels_text=(
-                list(batch.planning_labels_text)
-                if batch.planning_labels_text is not None
-                else event_instructions
-            ),
         )
         ready.validate()
         return ready
@@ -595,23 +603,12 @@ class NativeTrainer:
             output = self._training_forward(ready, noise)
             forward_time = time.perf_counter() - model_forward_start
         self.last_model_forward_time = forward_time
-        auxiliary_index = (
-            ready.mode_mask
-            if ready.mode_mask is not None
-            else torch.full(
-                (ready.clean_action.shape[0],),
-                ready.mode is InteractionMode.AUTO,
-                dtype=torch.bool,
-                device=ready.clean_action.device,
-            )
-        )
+        auxiliary_index = ready.auto_mask
         semantic_target = ready.semantic_target
         semantic_mask = ready.semantic_mask
-        planning_labels = ready.planning_labels
         if bool(auxiliary_index.any()) and not bool(auxiliary_index.all()):
             semantic_target = _select_optional(semantic_target, auxiliary_index)
             semantic_mask = _select_optional(semantic_mask, auxiliary_index)
-            planning_labels = _select_optional(planning_labels, auxiliary_index)
         result = self.objective(
             ObjectiveInputs(
                 video_prediction=output.video_velocity,
@@ -643,12 +640,6 @@ class NativeTrainer:
                     else output.metrics.get("semantic_mask")
                 ),
                 semantic_active=bool(auxiliary_index.any()),
-                planning_logits=output.metrics.get("planning_logits"),
-                planning_labels=(
-                    planning_labels
-                    if planning_labels is not None
-                    else output.metrics.get("planning_labels")
-                ),
             )
         )
         loss = result.loss / self.gradient_accumulation_steps
@@ -716,19 +707,8 @@ class NativeTrainer:
 
         self.callbacks.on_train_end(self)
 
-    def _training_forward(
-        self,
-        ready: ModelReadyTrainingBatch,
-        noise: Wan22TrainingInputs,
-    ) -> WorldActionOutput:
-        mode_mask = ready.mode_mask
-        if mode_mask is None:
-            mode_mask = torch.full(
-                (ready.clean_action.shape[0],),
-                ready.mode is InteractionMode.AUTO,
-                dtype=torch.bool,
-                device=ready.clean_action.device,
-            )
+    def _routed_batches(self, ready: ModelReadyTrainingBatch):
+        mode_mask = ready.auto_mask
         self._validate_training_modes(mode_mask)
         condition_ids = ready.condition_ids
         if condition_ids is None:
@@ -740,58 +720,127 @@ class NativeTrainer:
             )
         else:
             condition_ids = condition_ids.to(device=ready.clean_action.device)
-        outputs: list[tuple[Tensor, WorldActionOutput]] = []
-        for mode, selected_mode in (
-            (InteractionMode.AUTO, mode_mask),
-            (InteractionMode.INTERACTIVE, ~mode_mask),
+        routes = {}
+        for mode, mode_selection in (
+            (InteractionMode.AUTO, mode_mask), (InteractionMode.INTERACTIVE, ~mode_mask)
         ):
-            for condition_mode, demo_length in _condition_groups(
-                condition_ids,
-                selected_mode,
-                ready.prompts.demo_video_mask,
+            for condition, demo_length in _condition_groups(
+                condition_ids, mode_selection, ready.prompts.demo_video_mask
             ):
-                selected = selected_mode & (condition_ids == condition_mode.id)
+                selected = mode_selection & (condition_ids == condition.id)
                 if demo_length is not None:
                     assert ready.prompts.demo_video_mask is not None
-                    lengths = ready.prompts.demo_video_mask.sum(dim=1).to(
-                        device=selected.device
-                    )
+                    lengths = ready.prompts.demo_video_mask.sum(dim=1).to(device=selected.device)
                     selected &= lengths == demo_length
-                if not bool(selected.any()):
-                    continue
-                subset = _select_ready_batch(
-                    ready,
-                    selected,
-                    mode,
-                    condition_mode,
-                    demo_length=demo_length,
+                routes[mode, condition, demo_length] = (selected, selected.nonzero().flatten())
+        sizes = self._sharded_window_route_sizes(
+            {route: len(rows) for route, (_, rows) in routes.items()}
+        )
+        for route, (selected, rows) in routes.items():
+            mode, condition, demo_length = route
+            padding = sizes[route] - len(rows)
+            if padding:
+                rows = torch.cat((rows, rows[-1:].expand(padding)))
+            subset = _select_ready_batch(ready, rows, mode, condition, demo_length=demo_length)
+            yield mode, selected, rows, padding, subset
+
+    def _uses_sharded_window(self) -> bool:
+        engine = self.runtime.engine
+        if engine is None or self.runtime.world_size == 1:
+            return False
+        auto = getattr(getattr(self.policy, "condition_router", None), "auto", None)
+        return (
+            getattr(getattr(auto, "vlm", None), "vlm_input_mode", None) == "joint_window"
+            and engine.zero_optimization_partition_weights()
+        )
+
+    def _gather_window_metadata(self, value):
+        group = self.runtime.engine.data_parallel_group
+        values = [None] * torch.distributed.get_world_size(group)
+        torch.distributed.all_gather_object(values, value, group=group)
+        return values
+
+    def _check_window_vae_geometry(
+        self, video: Tensor, prompts: PromptBatch, *, preencoded: bool = False
+    ) -> None:
+        # The clean-video VAE runs before prompt routing, once per sample and
+        # temporal chunk. A tiled VAE also runs once per spatial tile.
+        geometry = {}
+        if not preencoded:
+            geometry["video"] = tuple(video.shape[:2])
+        elif self.prompt_schedule is not None:
+            # The schedule broadcasts a batch-sized mode mask before routing.
+            geometry["batch"] = video.shape[0]
+        codec = getattr(getattr(self.policy, "visual_memory", None), "codec", None)
+        if getattr(codec, "tiled", False):
+            geometry["video_hw"] = tuple(video.shape[-2:])
+            for name in ("goal_images", "demo_videos"):
+                visual = getattr(prompts, name)
+                if visual is not None:
+                    geometry[name] = tuple(visual.shape[-2:])
+        if not geometry:
+            return
+        shapes = self._gather_window_metadata(geometry)
+        if any(shape != geometry for shape in shapes):
+            raise ValueError(
+                "ZeRO-3 joint_window requires the same WAM video batch size and frame count "
+                "on all ranks, and matching video and prompt resolutions for a tiled VAE. "
+                f"Observed geometries: {shapes}"
+            )
+
+    def _sharded_window_route_sizes(self, sizes):
+        if not self._uses_sharded_window():
+            return sizes
+        # Both Qwen and Wan's VAE run once per sample. Give every shard the
+        # same call sequence; the caller discards padding before computing losses.
+        rank_sizes = self._gather_window_metadata(sizes)
+        if any(other.keys() != sizes.keys() for other in rank_sizes):
+            raise ValueError(
+                "ZeRO-3 joint_window requires every rank to execute the same WAM routes "
+                "in each microbatch. Group the data by interaction mode, prompt condition "
+                "and demo length across ranks, or use ZeRO-2."
+            )
+        return {route: max(other[route] for other in rank_sizes) for route in sizes}
+
+    def _training_forward(
+        self, ready: ModelReadyTrainingBatch, noise: Wan22TrainingInputs,
+    ) -> WorldActionOutput:
+        mode_mask = ready.auto_mask
+        outputs: list[tuple[Tensor, WorldActionOutput]] = []
+        for mode, selected, rows, padding, subset in self._routed_batches(ready):
+            output = self.runtime.forward(
+                mode=mode,
+                observation=subset.observation,
+                prompts=subset.prompts,
+                clean_video=subset.clean_video,
+                clean_action=subset.clean_action,
+                noisy_video=noise.noisy_video[rows],
+                noisy_action=noise.noisy_action[rows],
+                video_timestep=noise.video_timestep[rows],
+                action_timestep=noise.action_timestep[rows],
+                clean_video_latents=subset.clean_video_latents,
+                clean_video_normalized=subset.clean_video_normalized,
+            )
+            if not isinstance(output, WorldActionOutput):
+                raise TypeError(
+                    "policy.training_forward must return WorldActionOutput"
                 )
-                output = self.runtime.forward(
-                    mode=mode,
-                    observation=subset.observation,
-                    prompts=subset.prompts,
-                    clean_video=subset.clean_video,
-                    clean_action=subset.clean_action,
-                    noisy_video=noise.noisy_video[selected],
-                    noisy_action=noise.noisy_action[selected],
-                    video_timestep=noise.video_timestep[selected],
-                    action_timestep=noise.action_timestep[selected],
-                    planning_supervision=(
-                        mode is InteractionMode.AUTO
-                        and self.objective.planning_ce_weight > 0
-                    ),
-                    clean_video_latents=subset.clean_video_latents,
-                    clean_video_normalized=subset.clean_video_normalized,
+            if output.video_velocity is None or output.action_velocity is None:
+                raise RuntimeError(
+                    "training output must contain video and action velocity"
                 )
-                if not isinstance(output, WorldActionOutput):
-                    raise TypeError(
-                        "policy.training_forward must return WorldActionOutput"
-                    )
-                if output.video_velocity is None or output.action_velocity is None:
-                    raise RuntimeError(
-                        "training output must contain video and action velocity"
-                    )
-                outputs.append((selected, output))
+            if padding:
+                # Predictions and per-sample semantic metrics are batch-sized.
+                output = replace(
+                    output,
+                    video_velocity=output.video_velocity[:-padding],
+                    action_velocity=output.action_velocity[:-padding],
+                    metrics={
+                        key: value[:-padding] if value.ndim and value.size(0) == len(rows) else value
+                        for key, value in output.metrics.items()
+                    },
+                )
+            outputs.append((selected, output))
 
         if not outputs:
             raise RuntimeError("training batch produced no routed WAM outputs")
@@ -971,9 +1020,17 @@ class NativeTrainer:
                 raise TypeError(
                     "TrainingBatch requires an explicit TrainingBatchAdapter"
                 )
-            ready = self.batch_adapter(_move_tensors(batch, self.runtime.device))
+            batch = _move_tensors(batch, self.runtime.device)
+            if self._uses_sharded_window() and isinstance(self.batch_adapter, NativeWan22BatchAdapter):
+                ready = self.batch_adapter(
+                    batch, check_vae_geometry=self._check_window_vae_geometry
+                )
+            else:
+                ready = self.batch_adapter(batch)
         elif isinstance(batch, ModelReadyTrainingBatch):
             ready = batch
+            if self._uses_sharded_window():
+                self._check_window_vae_geometry(ready.clean_video, ready.prompts, preencoded=True)
         else:
             raise TypeError(
                 "batch must be TrainingBatch or ModelReadyTrainingBatch"
@@ -1167,6 +1224,19 @@ class NativeTrainer:
         self.runtime.barrier()
         return destination
 
+    def _matches_checkpoint_config(self, saved: Mapping[str, Any]) -> bool:
+        # Earlier frozen-WAM recipes serialized the inactive CE weight as zero,
+        # while Swift-era frozen checkpoints omitted it.
+        def canonical(config: Mapping[str, Any]) -> Mapping[str, Any]:
+            objective = config.get("objective")
+            if isinstance(objective, Mapping) and objective.get("planning_ce_weight") == 0:
+                objective = dict(objective)
+                del objective["planning_ce_weight"]
+                return {**config, "objective": objective}
+            return config
+
+        return isinstance(saved, Mapping) and canonical(saved) == canonical(self.config_metadata)
+
     def load_checkpoint(
         self,
         path: str | Path,
@@ -1264,7 +1334,7 @@ class NativeTrainer:
             or metadata["world_size"] != self.runtime.world_size
         ):
             raise ValueError("checkpoint distributed runtime does not match current run")
-        if metadata["config"] != self.config_metadata:
+        if not self._matches_checkpoint_config(metadata["config"]):
             raise ValueError("checkpoint config metadata does not match trainer config")
         expected_rank_files = [
             self._deepspeed_rank_filename(rank)
@@ -1516,7 +1586,7 @@ class NativeTrainer:
             raise ValueError(
                 "checkpoint data_batches_consumed must be a non-negative integer"
             )
-        if metadata["config"] != self.config_metadata:
+        if not self._matches_checkpoint_config(metadata["config"]):
             raise ValueError("checkpoint config metadata does not match trainer config")
         schedule_state = metadata["prompt_schedule"]
         if (self.prompt_schedule is None) != (schedule_state is None):
@@ -1683,7 +1753,7 @@ class NativeTrainer:
                 raise ValueError("checkpoint prompt schedule max_steps differs")
         if not isinstance(payload["config"], dict):
             raise TypeError("checkpoint config metadata must be a mapping")
-        if payload["config"] != self.config_metadata:
+        if not self._matches_checkpoint_config(payload["config"]):
             raise ValueError("checkpoint config metadata does not match trainer config")
         callback_state = payload["callbacks"]
         if not isinstance(callback_state, dict):
@@ -1958,8 +2028,6 @@ def _merge_auto_metrics(
         "semantic_prediction",
         "semantic_target",
         "semantic_mask",
-        "planning_logits",
-        "planning_labels",
     ):
         metric_mask = auto_mask
         metric_indices = metric_mask.nonzero(as_tuple=False).flatten()
@@ -1977,10 +2045,9 @@ def _merge_auto_metrics(
             max(value.shape[dimension] for _, value in pieces)
             for dimension in range(1, first.ndim)
         )
-        fill_value = -100 if name == "planning_labels" else 0
         merged = torch.full(
             (len(metric_indices), *trailing_shape),
-            fill_value,
+            0,
             dtype=first.dtype,
             device=first.device,
         )
@@ -1993,7 +2060,7 @@ def _merge_auto_metrics(
             if value.shape[1:] != trailing_shape:
                 padded = torch.full(
                     (value.shape[0], *trailing_shape),
-                    fill_value,
+                    0,
                     dtype=value.dtype,
                     device=value.device,
                 )
@@ -2019,19 +2086,19 @@ def _select_text(
 
 def _select_ready_batch(
     batch: ModelReadyTrainingBatch,
-    mask: Tensor,
+    rows: Tensor,
     mode: InteractionMode,
     condition_mode: ConditionMode,
     *,
     demo_length: int | None = None,
 ) -> ModelReadyTrainingBatch:
-    indices_tensor = mask.nonzero(as_tuple=False).flatten()
-    indices = indices_tensor.detach().cpu().tolist()
+    indices = rows.detach().cpu().tolist()
 
     def select(value: Tensor) -> Tensor:
-        return value.index_select(
-            0, indices_tensor.to(device=value.device)
-        )
+        return value.index_select(0, rows.to(device=value.device))
+
+    def select_optional(value: Tensor | None) -> Tensor | None:
+        return select(value) if value is not None else None
 
     prompts = batch.prompts
     goal_images = (
@@ -2063,20 +2130,14 @@ def _select_ready_batch(
             device=batch.clean_action.device,
         ),
         observation=ObservationBatch(
+            vlm_window=select_optional(batch.observation.vlm_window),
+            vlm_window_mask=select_optional(batch.observation.vlm_window_mask),
             images=select(batch.observation.images),
             head_view=select(batch.observation.head_view),
             proprioception=select(batch.observation.proprioception),
             embodiment_id=select(batch.observation.embodiment_id),
-            vlm_history_images=(
-                None
-                if batch.observation.vlm_history_images is None
-                else select(batch.observation.vlm_history_images)
-            ),
-            vlm_history_mask=(
-                None
-                if batch.observation.vlm_history_mask is None
-                else select(batch.observation.vlm_history_mask)
-            ),
+            vlm_history_images=select_optional(batch.observation.vlm_history_images),
+            vlm_history_mask=select_optional(batch.observation.vlm_history_mask),
         ),
         prompts=PromptBatch(
             vlm_planning_text=_select_text(prompts.vlm_planning_text, indices),
@@ -2086,9 +2147,6 @@ def _select_ready_batch(
             negative_vlm_text=_select_text(prompts.negative_vlm_text, indices),
             negative_language_instruction=_select_text(
                 prompts.negative_language_instruction, indices
-            ),
-            planning_labels_text=_select_text(
-                prompts.planning_labels_text, indices
             ),
             goal_images=goal_images,
             goal_image_mask=(
@@ -2116,20 +2174,18 @@ def _select_ready_batch(
         clean_video_latents=select(batch.clean_video_latents),
         clean_action=select(batch.clean_action),
         clean_video_normalized=batch.clean_video_normalized,
-        action_mask=_select_optional(batch.action_mask, mask),
-        video_weight=_select_optional(batch.video_weight, mask),
-        action_weight=_select_optional(batch.action_weight, mask),
+        action_mask=select_optional(batch.action_mask),
+        video_weight=select_optional(batch.video_weight),
+        action_weight=select_optional(batch.action_weight),
         action_dim_mask=(
-            _select_optional(batch.action_dim_mask, mask)
+            select_optional(batch.action_dim_mask)
             if batch.action_dim_mask is not None
             and batch.action_dim_mask.ndim > 1
             else batch.action_dim_mask
         ),
-        has_real_action=_select_optional(batch.has_real_action, mask),
-        semantic_target=_select_optional(batch.semantic_target, mask),
-        semantic_mask=_select_optional(batch.semantic_mask, mask),
-        planning_labels=_select_optional(batch.planning_labels, mask),
-        planning_labels_text=_select_text(batch.planning_labels_text, indices),
+        has_real_action=select_optional(batch.has_real_action),
+        semantic_target=select_optional(batch.semantic_target),
+        semantic_mask=select_optional(batch.semantic_mask),
     )
     selected.validate()
     return selected

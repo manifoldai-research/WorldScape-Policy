@@ -25,6 +25,7 @@ from worldscape_policy.data.temporal import (
     LanguageTemporalPacker,
     VLMHistorySampler,
 )
+from worldscape_policy.data.vlm_window import CAMERA_PREFIXES, PACKED_VIDEO_KEYS, SINGULAR_IMAGE_PREFIXES
 from worldscape_policy.geometry import quaternion_pose_to_rotation6d
 
 
@@ -165,6 +166,14 @@ def _read_video(path: Path) -> np.ndarray:
     return np.stack(frames).astype(np.uint8, copy=False)
 
 
+def _wam_camera_keys(arrays: Mapping[str, np.ndarray]) -> list[str]:
+    keys = [key for key in arrays if key.startswith(CAMERA_PREFIXES)]
+    if keys or any(key in arrays for key in PACKED_VIDEO_KEYS):
+        return keys
+    # Files using the HDF5 replay aliases may have only singular .image. columns.
+    return [key for key in arrays if key.startswith(SINGULAR_IMAGE_PREFIXES)]
+
+
 def _observations(
     arrays: Mapping[str, np.ndarray],
     *,
@@ -175,26 +184,15 @@ def _observations(
     selected_indices = (
         None if indices is None else np.asarray(indices, dtype=np.int64).reshape(-1)
     )
-    camera_prefixes = (
-        "observations.images.",
-        "observation.images.",
-        "observations.camera.",
-        "observation.camera.",
-    )
     cameras: list[tuple[str, np.ndarray, np.ndarray]] = []
-    for key, value in arrays.items():
-        if key.startswith(camera_prefixes):
-            name = key.rsplit(".", 1)[-1]
-            frames = _image_sequence(value)
-            full_frames = frames if mask is None else frames[mask]
-            selected = (
-                full_frames
-                if selected_indices is None
-                else full_frames[selected_indices]
-            )
-            cameras.append((name, selected, full_frames))
+    for key in _wam_camera_keys(arrays):
+        name = key.rsplit(".", 1)[-1]
+        frames = _image_sequence(arrays[key])
+        full_frames = frames if mask is None else frames[mask]
+        selected = full_frames if selected_indices is None else full_frames[selected_indices]
+        cameras.append((name, selected, full_frames))
     if not cameras:
-        direct = _first(arrays, ("observations.video", "observation.video", "video"))
+        direct = _first(arrays, PACKED_VIDEO_KEYS)
         if direct is None:
             raise ValueError("dataset episode contains no image observation")
         video = np.asarray(direct)
@@ -224,19 +222,9 @@ def _observations(
 def _observation_length(
     arrays: Mapping[str, np.ndarray], *, mask: np.ndarray | None = None
 ) -> int:
-    lengths: list[int] = []
-    for key, value in arrays.items():
-        if key.startswith(
-            (
-                "observations.images.",
-                "observation.images.",
-                "observations.camera.",
-                "observation.camera.",
-            )
-        ):
-            lengths.append(len(np.asarray(value)))
+    lengths = [len(arrays[key]) for key in _wam_camera_keys(arrays)]
     if not lengths:
-        direct = _first(arrays, ("observations.video", "observation.video", "video"))
+        direct = _first(arrays, PACKED_VIDEO_KEYS)
         if direct is not None:
             lengths.append(len(np.asarray(direct)))
     if not lengths:

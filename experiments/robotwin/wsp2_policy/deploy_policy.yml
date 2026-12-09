@@ -19,6 +19,8 @@ replan_steps: null
 skip_get_obs_within_replan: true
 observation_interval: null
 vlm_history_stride: null
+vlm_head_camera_key: null
+vlm_pretrained_path: null
 diffusion_view_layout: null
 vlm_preprocessing: null
 vlm_history_num_frames: 4

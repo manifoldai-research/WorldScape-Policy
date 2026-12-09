@@ -63,6 +63,8 @@ class AutoConditioner(nn.Module):
             or context_length <= 0
         ):
             raise ValueError("context_length must be a positive integer when configured")
+        if context_length is None and getattr(vlm, "vlm_input_mode", None) == "joint_window":
+            context_length = 512
         self.context_length = context_length
         self._event_memory_manager = EventMemoryManager(
             max_history_steps=self.max_history_steps,
@@ -128,7 +130,11 @@ class AutoConditioner(nn.Module):
             "visual_input_range": self.visual_input_range,
             "planning_supervision": planning_supervision,
         }
-        if observation.vlm_history_images is not None:
+        use_window = getattr(self.vlm, "vlm_input_mode", None) == "joint_window"
+        if use_window:
+            encode_kwargs["vlm_window"] = observation.vlm_window
+            encode_kwargs["vlm_window_mask"] = observation.vlm_window_mask
+        elif observation.vlm_history_images is not None:
             encode_kwargs["history_images"] = observation.vlm_history_images
             encode_kwargs["history_mask"] = observation.vlm_history_mask
         if prompts.planning_labels_text is not None:
@@ -149,6 +155,44 @@ class AutoConditioner(nn.Module):
             if features.planning_features.shape[0] != observation.images.shape[0]:
                 raise ValueError("VLM planning batch size does not match observations")
 
+        if use_window and training:
+            return self._joint_window_condition(features, training=True)
+
+        prompt_signature = prompts.condition_signature("auto")
+        previous = self._event_memory_manager.begin(
+            event_memory,
+            prompt_signature=prompt_signature,
+            has_planning=features.planning_features is not None,
+            training=training,
+        )
+        if use_window:
+            condition = self._joint_window_condition(features, training=False)
+        else:
+            condition = self._per_frame_condition(features, previous, training)
+        if training:
+            return condition
+
+        # The VLM runs on every chunk. WAM keeps the first committed pair
+        # of conditions for the rest of the causal window.
+        positive = condition.cross_attention_tokens
+        negative = condition.negative_cross_attention_tokens
+        assert negative is not None
+        positive, negative = self._event_memory_manager.cached_conditions(
+            previous, positive, negative
+        )
+        condition.cross_attention_tokens = positive
+        condition.negative_cross_attention_tokens = negative
+        condition.event_memory = self._event_memory_manager.cache_conditions(
+            condition.event_memory or previous,
+            positive=positive,
+            negative=negative,
+            prompt_signature=prompt_signature,
+        )
+        return condition
+
+    def _per_frame_condition(
+        self, features: AutoPlanningFeatures, previous: EventMemoryState, training: bool
+    ) -> Conditioning:
         perception = self.token_pooler(features.perception_features)
         planning = features.planning_features
         self._require_matching_token_widths(perception, planning)
@@ -187,15 +231,6 @@ class AutoConditioner(nn.Module):
         else:
             projected_negative = projected
 
-        prompt_signature = tuple(planning_text) + tuple(
-            prompts.negative_vlm_text or ()
-        )
-        previous = self._event_memory_manager.begin(
-            event_memory,
-            prompt_signature=prompt_signature,
-            has_planning=planning is not None,
-            training=training,
-        )
         history_tokens = (
             projected_history
             if projected_history is not None
@@ -262,20 +297,6 @@ class AutoConditioner(nn.Module):
         negative_condition = self._pad_context(
             self.output_norm(projected_negative)
         )
-        if not training:
-            positive_condition, negative_condition = (
-                self._event_memory_manager.cached_conditions(
-                    previous,
-                    positive_condition,
-                    negative_condition,
-                )
-            )
-            next_memory = self._event_memory_manager.cache_conditions(
-                next_memory,
-                positive=positive_condition,
-                negative=negative_condition,
-                prompt_signature=prompt_signature,
-            )
         return Conditioning(
             cross_attention_tokens=positive_condition,
             negative_cross_attention_tokens=negative_condition,
@@ -292,7 +313,36 @@ class AutoConditioner(nn.Module):
             planning_labels=features.planning_labels if training else None,
         )
 
+    def _joint_window_condition(
+        self, features: AutoPlanningFeatures, training: bool
+    ) -> Conditioning:
+        current = self._project(
+            torch.cat([features.perception_features, features.planning_features], dim=1)
+        )
+        negative = current
+        if features.negative_perception_features is not None:
+            negative = self._project(
+                torch.cat([features.negative_perception_features, features.negative_planning_features], dim=1)
+            )
+        fused, _ = self.event_memory(
+            current,
+            history_tokens=self._project(features.history_perception_features),
+            history_mask=features.history_mask,
+            task_embeddings=self._project(features.task_embedding),
+        )
+        fused = torch.where(features.history_mask.any(1)[:, None, None], fused, current)
+        positive = self._pad_context(self.output_norm(fused))
+        return Conditioning(
+            cross_attention_tokens=positive,
+            negative_cross_attention_tokens=self._pad_context(self.output_norm(negative)),
+            semantic_prediction=positive if training else None,
+        )
+
     def promote_pending(
         self, previous: EventMemoryState | None
     ) -> EventMemoryState | None:
+        if getattr(self.vlm, "vlm_input_mode", None) == "joint_window":
+            # History comes from the input images. Only conditions were cached
+            # in this state, and they expire when WAM starts a new window.
+            return None
         return self._event_memory_manager.promote_pending(previous)

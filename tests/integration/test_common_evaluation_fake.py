@@ -137,3 +137,46 @@ def test_fake_simulator_rejection_discards_candidate_state():
     assert runtime.commits == 0
     assert runtime.discards == 1
     assert not runtime.has_pending_prediction
+
+
+def test_libero_joint_window_uses_environment_steps_and_resets_each_trial():
+    from evals.common.vlm_window import JointWindowInputs
+
+    class CountingSimulator(FakeSimulator):
+        def reset(self, **kwargs):
+            self.step_count = 0
+            return _observation()
+
+        def step(self, action):
+            self.step_count += 1
+            value = _observation()
+            value["agentview_image"].fill(self.step_count)
+            return value, 0.0, self.step_count == 28, {}
+
+    class WindowRuntime(FakeRuntime):
+        def __init__(self):
+            super().__init__()
+            self.windows = []
+
+        def predict(self, **kwargs):
+            observation = kwargs["observation"]
+            observation.validate()
+            assert observation.proprioception.shape == (1, 1, 64)
+            assert observation.images.min().item() == -1.0
+            assert observation.vlm_window.dtype == torch.uint8
+            self.windows.append(observation.vlm_window[0, :, 0, 0, 0].tolist())
+            return super().predict(**kwargs)
+
+    runtime = WindowRuntime()
+    result = EvaluationRunner(
+        runtime, SimulatorEvaluationEnvironment(CountingSimulator()),
+        LiberoAdapter(joint_window=JointWindowInputs(1, 64, "minus_one_one")),
+    ).run(
+        TaskSuite([EvaluationTask("first", "pick"), EvaluationTask("second", "place")]),
+        EvaluationConfig("auto", max_steps=28),
+        generator=torch.Generator(),
+    )
+    assert all(episode.error is None for episode in result.episodes)
+    assert runtime.windows[:28] == runtime.windows[28:]
+    assert runtime.windows[0] == [0]
+    assert runtime.windows[24:28] == [[24], [0, 25], [1, 26], [2, 27]]

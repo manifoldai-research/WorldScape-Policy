@@ -83,7 +83,6 @@ objective:
   _target_: worldscape_policy.training.objective.CompositeObjective
   world_flow_weight: 1.0
   semantic_forcing_weight: 0.0
-  planning_ce_weight: ${oc.decode:${oc.env:PLANNING_CE_LOSS_WEIGHT,0.0}}
   semantic_loss:
     _target_: worldscape_policy.training.objective.SemanticForcingLoss
     cosine_weight: 1.0

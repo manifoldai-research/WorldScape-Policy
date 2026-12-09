@@ -41,8 +41,6 @@ class ObjectiveInputs:
     semantic_target: Tensor | None = None
     semantic_mask: Tensor | None = None
     semantic_active: bool = True
-    planning_logits: Tensor | None = None
-    planning_labels: Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -283,46 +281,6 @@ class AlignmentLoss(nn.Module):
         return (value * weights).sum(dim=1) / weights.sum(dim=1).clamp_min(1.0)
 
 
-class PlanningCELoss(nn.Module):
-    """Token-level planning cross entropy with legacy sequence truncation."""
-
-    def __init__(self, *, ignore_index: int = -100) -> None:
-        super().__init__()
-        self.ignore_index = int(ignore_index)
-
-    def forward(self, logits: Tensor, labels: Tensor) -> LossResult:
-        if logits.ndim != 3:
-            raise ValueError("planning logits must have shape [B, T, V]")
-        if labels.ndim == 1:
-            labels = labels.unsqueeze(0)
-        if labels.ndim != 2 or labels.shape[0] != logits.shape[0]:
-            raise ValueError("planning labels must have shape [B, T]")
-        length = min(logits.shape[1], labels.shape[1])
-        if length == 0:
-            loss = logits.sum() * 0.0
-            return LossResult(
-                loss=loss,
-                metrics={"loss": loss.detach(), "valid_tokens": _scalar(0, loss)},
-                skipped=True,
-            )
-        labels = labels[:, :length].to(device=logits.device, dtype=torch.long)
-        valid_tokens = (labels != self.ignore_index).sum()
-        if int(valid_tokens.item()) == 0:
-            raise ValueError(
-                "planning labels contain no supervised tokens; planning CE cannot "
-                "be enabled without planning targets"
-            )
-        loss = F.cross_entropy(
-            logits[:, :length].reshape(-1, logits.shape[-1]),
-            labels.reshape(-1),
-            ignore_index=self.ignore_index,
-        )
-        return LossResult(
-            loss=loss,
-            metrics={"loss": loss.detach(), "valid_tokens": valid_tokens.detach()},
-        )
-
-
 class SemanticForcingLoss(nn.Module):
     """Distill a training-only semantic target into condition features."""
 
@@ -371,7 +329,7 @@ class SemanticForcingLoss(nn.Module):
 
 
 class CompositeObjective(nn.Module):
-    """Plan-defined action + world + semantic + optional planning objective."""
+    """Combine action, world and semantic losses."""
 
     def __init__(
         self,
@@ -382,23 +340,21 @@ class CompositeObjective(nn.Module):
         video_loss: VideoFlowLoss | None = None,
         action_loss: ActionFlowLoss | None = None,
         semantic_loss: SemanticForcingLoss | None = None,
-        planning_loss: PlanningCELoss | None = None,
     ) -> None:
         super().__init__()
+        if planning_ce_weight != 0:
+            raise ValueError("WAM training requires a frozen VLM and planning_ce_weight=0.")
         for name, value in (
             ("world_flow_weight", world_flow_weight),
             ("semantic_forcing_weight", semantic_forcing_weight),
-            ("planning_ce_weight", planning_ce_weight),
         ):
             if value < 0:
                 raise ValueError(f"{name} must be non-negative")
         self.world_flow_weight = float(world_flow_weight)
         self.semantic_forcing_weight = float(semantic_forcing_weight)
-        self.planning_ce_weight = float(planning_ce_weight)
         self.video_loss = video_loss or VideoFlowLoss()
         self.action_loss = action_loss or ActionFlowLoss()
         self.semantic_loss = semantic_loss or SemanticForcingLoss()
-        self.planning_loss = planning_loss or PlanningCELoss()
 
     def forward(self, inputs: ObjectiveInputs) -> ObjectiveResult:
         video = self.video_loss(
@@ -424,34 +380,22 @@ class CompositeObjective(nn.Module):
                 inputs.semantic_target,
                 mask=inputs.semantic_mask,
             )
-        planning = LossResult(zero, {"loss": zero.detach()}, skipped=True)
-        if self.planning_ce_weight > 0:
-            if inputs.planning_logits is None or inputs.planning_labels is None:
-                raise ValueError(
-                    "planning logits and labels are required when planning CE is enabled"
-                )
-            planning = self.planning_loss(
-                inputs.planning_logits, inputs.planning_labels
-            )
 
         terms = {
             "action_flow": action,
             "video_flow": video,
             "semantic_forcing": semantic,
-            "planning_ce": planning,
         }
         total = (
             action.loss
             + self.world_flow_weight * video.loss
             + self.semantic_forcing_weight * semantic.loss
-            + self.planning_ce_weight * planning.loss
         )
         metrics: dict[str, Tensor] = {"loss": total.detach()}
         weights = {
             "action_flow": 1.0,
             "video_flow": self.world_flow_weight,
             "semantic_forcing": self.semantic_forcing_weight,
-            "planning_ce": self.planning_ce_weight,
         }
         for name, result in terms.items():
             metrics[f"{name}/weighted_loss"] = (
@@ -473,7 +417,6 @@ __all__ = [
     "LossResult",
     "ObjectiveInputs",
     "ObjectiveResult",
-    "PlanningCELoss",
     "SemanticForcingLoss",
     "VideoFlowLoss",
     "WorldScapeObjective",

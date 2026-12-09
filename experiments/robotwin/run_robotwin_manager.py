@@ -462,6 +462,8 @@ class NativeRoboTwinTaskRunner:
             ),
             "observation_interval": evaluation.get("observation_interval"),
             "vlm_history_stride": evaluation.get("vlm_history_stride"),
+            "vlm_head_camera_key": evaluation.get("vlm_head_camera_key"),
+            "vlm_pretrained_path": evaluation.get("vlm_pretrained_path"),
             "diffusion_view_layout": evaluation.get("diffusion_view_layout"),
             "vlm_preprocessing": evaluation.get("vlm_preprocessing"),
             "vlm_history_num_frames": int(

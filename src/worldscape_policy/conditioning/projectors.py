@@ -81,12 +81,14 @@ class LayerwiseQFormer(nn.Module):
                 f"Expected {self.num_layers} layers, got {len(hidden_states_list)}"
             )
         batch = hidden_states_list[0].size(0)
-        hidden_states_list = list(
-            self.proj(torch.stack(hidden_states_list, dim=1)).unbind(dim=1)
-        )
+        hidden_states = torch.stack(hidden_states_list, dim=1)
+        if not torch.is_autocast_enabled(hidden_states.device.type):
+            # Qwen can return FP32 states when DeepSpeed keeps QFormer in BF16.
+            hidden_states = hidden_states.to(dtype=self.proj.weight.dtype)
+        projected_states = self.proj(hidden_states).unbind(dim=1)
         query = self.query_tokens.unsqueeze(0).expand(batch, -1, -1)
         for index, layer in enumerate(self.layers):
-            query = layer(query, hidden_states_list[index], encoder_attention_mask)
+            query = layer(query, projected_states[index], encoder_attention_mask)
         return query
 
 

@@ -295,6 +295,18 @@ class CheckpointTransformArtifact:
         )
 
 
+def convert_uint8_image(value: torch.Tensor, image_input_range: str) -> torch.Tensor:
+    """Convert raw RGB pixels to the checkpoint's public visual range."""
+    if value.dtype != torch.uint8:
+        raise TypeError("Native image transform expects uint8 input")
+    if image_input_range == "uint8":
+        return value
+    result = value.float().div(255.0)
+    if image_input_range == "minus_one_one":
+        result = result.mul(2.0).sub(1.0)
+    return result
+
+
 class NativeCheckpointTransform:
     """WSP-owned image/state/action transform with no Groot runtime imports."""
 
@@ -314,14 +326,7 @@ class NativeCheckpointTransform:
         return self
 
     def apply_image(self, value: torch.Tensor) -> torch.Tensor:
-        if value.dtype != torch.uint8:
-            raise TypeError("Native image transform expects uint8 input")
-        if self.image_input_range == "uint8":
-            return value
-        result = value.float().div(255.0)
-        if self.image_input_range == "minus_one_one":
-            result = result.mul(2.0).sub(1.0)
-        return result
+        return convert_uint8_image(value, self.image_input_range)
 
     def apply_state(self, data: Mapping[str, Any]) -> torch.Tensor:
         values = []

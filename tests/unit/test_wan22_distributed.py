@@ -181,3 +181,20 @@ def test_subgroup_broadcast_translates_relative_source_to_global(
     tensor = torch.tensor([1])
     assert collective.broadcast(tensor, src=1) is tensor
     assert calls == [(tensor, 4, group)]
+
+
+@torch.no_grad()
+def test_vae_temporal_cache_survives_zero3_positional_input_hooks():
+    from worldscape_policy.wam.wan22.vae import VideoVAE38_
+
+    vae = VideoVAE38_(dim=8, dec_dim=8, z_dim=4, num_res_blocks=1).eval()
+    video = torch.randn(1, 3, 5, 32, 32)
+    scale = [torch.zeros(4), torch.ones(4)]
+    expected = vae.encode(video, scale)
+
+    def copy_positional_lists(module, args):
+        return tuple(list(arg) if isinstance(arg, list) else arg for arg in args)
+
+    for module in vae.encoder.modules():
+        module.register_forward_pre_hook(copy_positional_lists)
+    torch.testing.assert_close(vae.encode(video, scale), expected, rtol=0, atol=0)

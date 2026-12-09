@@ -17,6 +17,13 @@ profiles:
     stage2:
       model:
         initialization: checkpoint_overlay
+        model_config:
+          model:
+            condition_router:
+              auto:
+                vlm:
+                  parameters:
+                    vlm_input_mode: ${oc.env:VLM_INPUT_MODE,per_frame}
 
 model:
   initialization: checkpoint_overlay
@@ -93,7 +100,6 @@ objective:
   _target_: worldscape_policy.training.objective.CompositeObjective
   world_flow_weight: 1.0
   semantic_forcing_weight: ${oc.decode:${oc.env:ALIGN_LOSS_WEIGHT,0.001}}
-  planning_ce_weight: ${oc.decode:${oc.env:PLANNING_CE_LOSS_WEIGHT,0.0}}
   semantic_loss:
     _target_: worldscape_policy.training.objective.SemanticForcingLoss
     cosine_weight: 1.0

@@ -25,6 +25,13 @@ def validate_diffusion_view_layout(
     return cast(DiffusionViewLayout, value)
 
 
+def checkpoint_diffusion_view_layout(value: object, *, path: str) -> DiffusionViewLayout:
+    # Older native bundles use the original name of the same T-shaped mosaic.
+    if value == "robotwin_concat":
+        return "mosaic_T"
+    return validate_diffusion_view_layout(value, path=path)
+
+
 def compose_three_view_mosaic(views: Tensor) -> Tensor:
     """Place ``[head, left, right]`` views in the canonical 2x2 layout."""
 

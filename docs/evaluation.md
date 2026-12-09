@@ -10,11 +10,20 @@ Optional backend packages are imported only after their backend is selected.
 pip install -e .                         # policy runtime and common CLI
 pip install -e ".[robotwin2]"            # RoboTwin 2 adapter dependencies
 pip install -e ".[agilex]"               # HDF5/real-robot dependencies
+pip install -e ".[vlm]"                  # joint-window Auto checkpoints
 ```
 
 RoboTwin source is vendored at `third_party/RoboTwin`, but its assets, cuRobo checkout, and
 simulator-specific binary dependencies must be installed separately by
 following that directory's README.
+
+For a `joint_window` Auto checkpoint, select `WSP_MODE=auto` in the evaluation
+recipe. The evaluator reads the VLM history length from the checkpoint. HDF5
+replay samples the raw head camera every 25 source frames and skips positions
+marked as non-execution. In live AgileX evaluation, the stride counts received
+camera observations. In RoboTwin it counts executed simulator steps. Each
+episode starts with just the current frame.
+See the [VLM guide](vlm-finetuning.md#multi-frame-auto-conditioning) for the input format.
 
 ## RoboTwin 2
 

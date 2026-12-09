@@ -60,6 +60,48 @@ def _raw(value=1):
     return (*cameras, state, value)
 
 
+@pytest.mark.parametrize(
+    ("mode", "parameters", "override", "expected"),
+    [
+        ("interactive", {"vlm_input_mode": "joint_window"}, None, {}),
+        ("auto", {}, None, {}),
+        (None, {"vlm_input_mode": "joint_window"}, "side",
+         {"vlm_window_history": 8, "vlm_head_camera_key": "side"}),
+        ("auto", {"vlm_input_mode": "joint_window", "vlm_max_history_frames": 0}, None,
+         {"vlm_window_history": 0, "vlm_head_camera_key": "head"}),
+    ],
+)
+def test_agilex_replay_and_visual_prompt_are_prepared_before_weights(
+    mode, parameters, override, expected, tmp_path, monkeypatch,
+):
+    from evals.agilex import evaluate
+    from worldscape_policy import native_builder
+
+    vlm = {"parameters": {**parameters, "vlm_head_camera_key": "head"}}
+    model = {"model": {"condition_router": {"auto": {"vlm": vlm}}}}
+    monkeypatch.setattr(native_builder, "checkpoint_mode", lambda *a, **kw: "auto")
+    monkeypatch.setattr(evaluate, "_single_adapter_model_configs", lambda _: (model, {}))
+    opened = []
+    monkeypatch.setattr(evaluate, "HDF5ReplayRobot", lambda path, **options: opened.append(options))
+    bundle = _bundle(state=evaluate._EEF_STATE_FIELDS, action=evaluate._EEF_ACTION_FIELDS)
+    monkeypatch.setattr("evals.common.checkpoint_runtime.load_checkpoint_transform_bundle", lambda *a: bundle)
+    monkeypatch.setattr(
+        native_builder, "build_wan22_policy_from_checkpoint", lambda *a, **kw: pytest.fail("loaded weights")
+    )
+
+    config = {
+        "mode": mode, "visual_input_range": "uint8",
+        "tasks": [{"id": "fold", "instruction": "fold shirt"}],
+        "backend_config": {
+            "path": "episode.hdf5", "state_action_normalization": "checkpoint", "vlm_head_camera_key": override,
+        },
+        "visual_prompt": {"kind": "goal", "source": "upload", "context_frames": 1},
+    }
+    with pytest.raises(ValueError, match="requires uploaded_visual_prompt"):
+        evaluate.run_agilex_recipe(config, checkpoint=tmp_path, output_dir=tmp_path)
+    assert opened == [{"video_columns": None, **expected}]
+
+
 def test_benchmark_configs_are_consolidated_by_platform():
     root = Path(__file__).resolve().parents[2] / "configs"
     platform_configs = {"agilex.yaml", "libero.yaml", "robotwin2.yaml"}
@@ -334,7 +376,7 @@ def test_common_agilex_profiles_resolve_train_eval_pair(
     assert training.data_loader.dataset_name == dataset_name
     assert training.freeze.config.event_memory is event_memory_frozen
     assert training.prompt_schedule.enabled is schedule_enabled
-    assert training.objective.planning_ce_weight == 0
+    assert training.freeze.config.vlm is True
     assert evaluation["mode"] == mode
     assert evaluation["tasks"][0]["id"] == task
     assert AgileXVisualPromptConfig.from_config(
